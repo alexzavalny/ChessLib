@@ -2,6 +2,7 @@ use crate::{
     engine,
     library::{self, Event, Filter, ImportStats, Loaded, Page, Request},
     pgn::{Game, Replay},
+    practice,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use objc2::{AnyThread, MainThreadMarker, rc::Retained, sel};
@@ -9,7 +10,7 @@ use objc2_app_kit::{NSApplication, NSSound};
 use objc2_foundation::{NSData, NSString, NSUserDefaults, ns_string};
 use shakmaty::{Color, EnPassantMode, Move, Piece, Position, Role, Setup, Square, fen::Fen};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -47,6 +48,7 @@ enum Leave {
     NewBoard,
     Play(PlaySettings),
     Train(Option<i64>),
+    Practice(i64, bool),
     Export(bool),
     LibraryFolder,
     Close,
@@ -62,12 +64,200 @@ struct Play {
     stash: (Option<Loaded>, Option<Replay>, usize),
     /// Set when replaying reviewed mistakes instead of playing Stockfish.
     train: Option<Train>,
+    /// Set when practising the open game's lines instead of playing Stockfish.
+    practice: Option<Practice>,
 }
 
 struct Train {
     puzzles: Vec<library::Puzzle>,
     index: usize,
     revealed: bool,
+}
+
+/// Move practice: the student plays one side of the open game's move tree (the book) from memory
+/// and the app plays the other. The board shows a scratch game of the moves played, which grows a
+/// variation for each line, so the book itself is never edited.
+struct Practice {
+    student: (i64, String),
+    /// The side the student plays.
+    color: Color,
+    book: Replay,
+    notes: crate::pgn::Notes,
+    /// Each book node's card when the move to it is the student's, and every line with such a move.
+    cards: Vec<Option<practice::Key>>,
+    lines: Vec<Vec<usize>>,
+    record: HashMap<practice::Key, practice::Card>,
+    /// Only the lines with a move the student missed before, the move missed most first.
+    most_missed: bool,
+    /// The line being practised, and the index on it the board goes back to before going on.
+    line: usize,
+    start: usize,
+    rewinding: bool,
+    /// The book node the board shows; the board's node is the same position in the scratch game.
+    book_at: usize,
+    /// When the next automatic step happens: a step back, the opponent's move or the next line.
+    wait: Instant,
+    /// The student already missed the move now asked, so it counts once.
+    missed: bool,
+    feedback: String,
+    line_mistakes: usize,
+    /// This session: lines finished, moves found, moves missed.
+    score: (usize, usize, usize),
+    /// Lines left this session: those with a move due when it began (every line when none was).
+    /// A line leaves once played through with none of its moves due; with none left, it is done.
+    todo: Vec<usize>,
+    /// The macOS system sound to play next: Glass for a line without mistakes, Basso for a wrong move.
+    sound: Option<&'static str>,
+}
+
+impl Practice {
+    /// Practice for `color` on `book`; it has no lines when the book has no move for that side, and
+    /// nothing to do with `most_missed` when the student has missed none of them.
+    fn new(student: (i64, String), color: Color, book: Replay, notes: crate::pgn::Notes, record: HashMap<practice::Key, practice::Card>, most_missed: bool) -> Self {
+        let cards = practice::cards(&book, color);
+        let lines = practice::lines(&book, &cards);
+        let mut practice = Practice {
+            student, color, book, notes, cards, lines, record, most_missed,
+            line: 0, start: 0, rewinding: false, book_at: 0, wait: Instant::now(),
+            missed: false, feedback: String::new(), line_mistakes: 0, score: (0, 0, 0), todo: vec![], sound: None,
+        };
+        let now = practice::now();
+        let (lines, cards, record) = (&practice.lines, &practice.cards, &practice.record);
+        practice.todo = if most_missed {
+            (0..lines.len()).filter(|&l| practice::misses(&lines[l], cards, record) > 0).collect()
+        } else {
+            let due: Vec<usize> = (0..lines.len()).filter(|&l| practice::due(&lines[l], cards, record, now)).collect();
+            if due.is_empty() { (0..lines.len()).collect() } else { due }
+        };
+        if !practice.todo.is_empty() {
+            practice.next_line(None);
+        }
+        practice
+    }
+    /// Picks the next line and where to go back to for it; `last` is the line just finished.
+    fn next_line(&mut self, last: Option<usize>) {
+        let now = practice::now();
+        self.line = practice::pick(&self.lines, &self.cards, &self.record, now, &self.todo, last, self.most_missed);
+        self.start = practice::start(&self.book, &self.lines[self.line], self.book_at, &self.cards, &self.record, now);
+        self.rewinding = true;
+        self.missed = false;
+        self.line_mistakes = 0;
+    }
+    /// The book node the line asks for next, when there is one.
+    fn expected(&self) -> Option<usize> {
+        (!self.rewinding).then(|| self.lines[self.line].get(self.book.nodes[self.book_at].ply + 1).copied()).flatten()
+    }
+    fn your_turn(&self) -> bool {
+        self.expected().is_some() && self.book.nodes[self.book_at].position.as_ref().is_some_and(|p| p.turn() == self.color)
+    }
+    /// Records the student's answer for the move to book node `node` and saves it.
+    fn answer(&mut self, db: &rusqlite::Connection, node: usize, right: bool) -> anyhow::Result<()> {
+        if right {
+            self.score.1 += 1;
+        } else {
+            self.score.2 += 1;
+            self.line_mistakes += 1;
+        }
+        let Some(key) = &self.cards[node] else { return Ok(()) };
+        let card = self.record.entry(key.clone()).or_default();
+        card.answer(right, practice::now());
+        library::save_practice(db, self.student.0, key, card)
+    }
+    /// Plays book node `node`, a child of the one shown, onto the scratch board at `at`.
+    fn advance(&mut self, game: &mut Game, board: &mut Replay, at: &mut usize, node: usize, now: Instant) -> anyhow::Result<()> {
+        let movement = practice::book_move(&self.book, node).ok_or_else(|| anyhow::anyhow!("The book move cannot be played"))?;
+        *at = game.play(board, *at, movement)?;
+        self.book_at = node;
+        self.missed = false;
+        let end = self.lines[self.line].last() == Some(&node);
+        if end {
+            self.score.0 += 1;
+            if !practice::due(&self.lines[self.line], &self.cards, &self.record, practice::now()) {
+                self.todo.retain(|&l| l != self.line);
+            }
+            self.feedback = match self.line_mistakes {
+                _ if self.todo.is_empty() => "All lines done! Leave practice, or start it again to go over them once more.".into(),
+                0 => "Line complete — no mistakes.".into(),
+                1 => "Line complete — 1 mistake. It will come back soon.".into(),
+                n => format!("Line complete — {n} mistakes. It will come back soon."),
+            };
+            if self.line_mistakes == 0 {
+                self.sound = Some("Glass");
+            }
+        }
+        self.wait = now + Duration::from_millis(if end { 1500 } else { 550 });
+        Ok(())
+    }
+    /// Takes the next automatic step once its time has come: one move back towards the line's
+    /// start, the opponent's book move, or on to the next line.
+    fn step(&mut self, game: &mut Game, board: &mut Replay, at: &mut usize, now: Instant) -> anyhow::Result<()> {
+        if now < self.wait || self.todo.is_empty() {
+            return Ok(());
+        }
+        if self.rewinding {
+            if self.book_at != self.lines[self.line][self.start] {
+                self.book_at = self.book.nodes[self.book_at].parent.unwrap_or(0);
+                *at = board.nodes[*at].parent.unwrap_or(0);
+                self.wait = now + Duration::from_millis(180);
+                return Ok(());
+            }
+            // A beat at the parting point before the line goes on.
+            self.rewinding = false;
+            self.feedback.clear();
+            self.wait = now + Duration::from_millis(600);
+            return Ok(());
+        }
+        match self.expected() {
+            None => {
+                self.next_line(Some(self.line));
+                Ok(())
+            }
+            Some(next) if !self.your_turn() => self.advance(game, board, at, next, now),
+            Some(_) => Ok(()),
+        }
+    }
+    /// The student's move: the line's book move goes on; any other is a mistake to try again,
+    /// unless it is the student's move in another line of the book.
+    fn try_move(&mut self, db: &rusqlite::Connection, game: &mut Game, board: &mut Replay, at: &mut usize, movement: Move, now: Instant) -> anyhow::Result<()> {
+        let Some(expected) = self.expected().filter(|_| self.your_turn()) else { return Ok(()) };
+        if practice::book_move(&self.book, expected) == Some(movement) {
+            let saved = if self.missed { Ok(()) } else { self.answer(db, expected, true) };
+            self.feedback.clear();
+            self.advance(game, board, at, expected, now)?;
+            return saved;
+        }
+        let Some(position) = self.book.nodes[self.book_at].position.clone() else { return Ok(()) };
+        let san = shakmaty::san::SanPlus::from_move(position, movement);
+        self.sound = Some("Basso");
+        if self.book.nodes[self.book_at].children.iter().any(|&c| practice::book_move(&self.book, c) == Some(movement)) {
+            self.feedback = format!("{san} is in the book too, but this line goes another way. Try again.");
+            return Ok(());
+        }
+        self.feedback = format!("{san} isn't the book move. Try again.");
+        if self.missed {
+            return Ok(());
+        }
+        self.missed = true;
+        self.answer(db, expected, false)
+    }
+    /// Plays the book move for the student; it counts as a mistake.
+    fn show_move(&mut self, db: &rusqlite::Connection, game: &mut Game, board: &mut Replay, at: &mut usize, now: Instant) -> anyhow::Result<()> {
+        let Some(expected) = self.expected().filter(|_| self.your_turn()) else { return Ok(()) };
+        let saved = if self.missed { Ok(()) } else { self.answer(db, expected, false) };
+        self.feedback.clear();
+        self.advance(game, board, at, expected, now)?;
+        saved
+    }
+}
+
+/// The "Move practice" dialog: every student, the chosen one, a new name being typed, and the
+/// chosen student's standing in the open game for the colour it was worked out for.
+struct PracticeSetup {
+    students: Vec<(i64, String)>,
+    student: Option<i64>,
+    name: String,
+    most_missed: bool,
+    summary: Option<((i64, bool), String)>,
 }
 
 /// The library's file name inside its folder.
@@ -134,6 +324,7 @@ pub struct App {
     play_setup: Option<PlaySettings>,
     /// The "Train on mistakes" player field while its dialog is open; the name is kept for next time.
     train_setup: bool,
+    practice_setup: Option<PracticeSetup>,
     /// The game awaiting delete confirmation: id and "White — Black".
     delete_game: Option<(i64, String)>,
     /// The move awaiting "Delete from here" confirmation.
@@ -184,6 +375,7 @@ pub struct App {
     sounds_enabled: bool,
     placement_sound: Option<Retained<NSSound>>,
     capture_sound: Option<Retained<NSSound>>,
+    slide_sound: Option<Retained<NSSound>>,
     selected_square: Option<Square>,
     /// The node the board last showed and when it changed, so pieces glide from there.
     slide: Option<(usize, Instant)>,
@@ -333,6 +525,7 @@ impl App {
             play: None,
             play_setup: None,
             train_setup: false,
+            practice_setup: None,
             delete_game: None,
             delete_from: None,
             folder_edit: None,
@@ -372,6 +565,7 @@ impl App {
                 .boolForKey(ns_string!("MuteBoardSounds")),
             placement_sound: BoardSound::Placement.load(),
             capture_sound: BoardSound::Capture.load(),
+            slide_sound: BoardSound::Slide.load(),
             selected_square: None,
             slide: None,
             dropped: false,
@@ -1154,6 +1348,15 @@ impl App {
         if self.loading {
             return;
         }
+        if self.practising() {
+            self.selected_square = None;
+            self.promotion.clear();
+            let before = self.current;
+            self.with_practice(|p, db, game, board, at| p.try_move(db, game, board, at, movement, Instant::now()));
+            // A rejected move changes nothing, so its drag must not skip the glide of the next one.
+            self.dropped &= self.current != before;
+            return;
+        }
         if let (Some(loaded), Some(replay)) = (&mut self.loaded, &mut self.replay) {
             let before = loaded.game.study.len();
             match loaded.game.play(replay, self.current, movement) {
@@ -1190,7 +1393,7 @@ impl App {
         let stash = (self.loaded.take(), self.replay.take(), self.current);
         self.show_scratch(game, position.as_ref());
         self.flipped = settings.human == Color::Black;
-        self.play = Some(Play { settings, job: None, error: None, stash, train: None });
+        self.play = Some(Play { settings, job: None, error: None, stash, train: None, practice: None });
     }
 
     /// An unsaved board at the start position, shown whenever no game is open.
@@ -1239,9 +1442,11 @@ impl App {
             let fen = Fen::from_position(position, EnPassantMode::Legal).to_string();
             game.tags.extend([("SetUp".into(), "1".into()), ("FEN".into(), fen)]);
         }
+        let mut notes = Default::default();
+        game.move_comments_into(&mut notes);
         self.replay = game.replay().ok();
         self.folded.clear();
-        self.loaded = Some(Loaded { id: -1, game, notes: Default::default(), starred: false });
+        self.loaded = Some(Loaded { id: -1, game, notes, starred: false });
         self.current = 0;
         self.dirty = false;
         // Scratch boards share an id, so replacing one must invalidate its old engine result.
@@ -1407,7 +1612,7 @@ impl App {
         self.loading = false;
         let stash = (self.loaded.take(), self.replay.take(), self.current);
         let settings = PlaySettings { human: Color::White, level: 0, show_evaluation: false };
-        self.play = Some(Play { settings, job: None, error: None, stash, train: Some(Train { puzzles, index: 0, revealed: false }) });
+        self.play = Some(Play { settings, job: None, error: None, stash, train: Some(Train { puzzles, index: 0, revealed: false }), practice: None });
         self.show_puzzle(0);
     }
 
@@ -1484,8 +1689,155 @@ impl App {
     fn leave_play(&mut self) {
         if let Some(play) = self.play.take() {
             (self.loaded, self.replay, self.current) = play.stash;
+            // Practice keeps the open game's moves as its book.
+            if let Some(practice) = play.practice {
+                self.replay = Some(practice.book);
+            }
             self.flipped = self.loaded.as_ref().is_some_and(|l| l.game.flipped);
             self.dirty = false;
+        }
+    }
+
+    fn practising(&self) -> bool {
+        self.play.as_ref().is_some_and(|p| p.practice.is_some())
+    }
+
+    /// The side Move practice is for: the one at the bottom of the board.
+    fn practice_color(&self) -> Color {
+        if self.flipped { Color::Black } else { Color::White }
+    }
+
+    fn open_practice_setup(&mut self) {
+        match library::students(&self.db) {
+            Ok(students) => {
+                let saved = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("PracticeStudent")) as i64;
+                let student = students.iter().map(|s| s.0).find(|&id| id == saved).or(students.first().map(|s| s.0));
+                self.practice_setup = Some(PracticeSetup { students, student, name: String::new(), most_missed: false, summary: None });
+            }
+            Err(e) => self.error = Some(format!("Could not read the students: {e}")),
+        }
+    }
+
+    /// How the student stands on the open game's lines for the practice colour.
+    fn practice_summary(&self, student: i64) -> String {
+        let Some(replay) = &self.replay else { return String::new() };
+        let color = self.practice_color();
+        let cards = practice::cards(replay, color);
+        let lines = practice::lines(replay, &cards);
+        if lines.is_empty() {
+            return format!("This game has no {} moves to practise.", if color == Color::White { "White" } else { "Black" });
+        }
+        let record = match library::practice_record(&self.db, student) {
+            Ok(record) => record,
+            Err(e) => return format!("Could not read the student's record: {e}"),
+        };
+        let (all, new, due, missed) = practice::tally(&cards, &record, practice::now());
+        let with_misses = lines.iter().filter(|l| practice::misses(l, &cards, &record) > 0).count();
+        format!("{} lines · {with_misses} with a missed move · {all} moves to know\n{new} never tried · {due} due for review · {missed} of them missed before", lines.len())
+    }
+
+    /// Practises the open game's lines from its start for the side at the bottom of the board: all
+    /// of them, or with `most_missed` those where the student missed a move.
+    fn start_practice(&mut self, student: i64, most_missed: bool) {
+        if !self.leave(Leave::Practice(student, most_missed)) {
+            return;
+        }
+        let (record, name) = match library::practice_record(&self.db, student).and_then(|r| Ok((r, library::students(&self.db)?))) {
+            Ok((record, students)) => (record, students.into_iter().find(|s| s.0 == student).map(|s| s.1).unwrap_or_default()),
+            Err(e) => {
+                self.error = Some(format!("Could not read the student's record: {e}"));
+                return;
+            }
+        };
+        let color = self.practice_color();
+        let Some(book) = self.replay.take() else { return };
+        let notes = self.loaded.as_ref().map(|l| l.notes.clone()).unwrap_or_default();
+        let practice = Practice::new((student, name.clone()), color, book, notes, record, most_missed);
+        if practice.todo.is_empty() {
+            let side = if color == Color::White { "White" } else { "Black" };
+            self.error = Some(if practice.lines.is_empty() {
+                format!("This game has no {side} moves to practise. Flip the board to practise the other side.")
+            } else {
+                format!("{name} hasn't missed any {side} moves in this game yet. Practise all lines first.")
+            });
+            self.replay = Some(practice.book);
+            return;
+        }
+        // Drop any library game still loading so it cannot replace the practice board.
+        self.load_seq += 1;
+        self.loading = false;
+        let stash = (self.loaded.take(), None, self.current);
+        let mut game = Game::default();
+        game.tags = vec![
+            ("Event".into(), "Move practice".into()),
+            ("White".into(), if color == Color::White { name.clone() } else { "Book".into() }),
+            ("Black".into(), if color == Color::Black { name } else { "Book".into() }),
+            ("Result".into(), "*".into()),
+        ];
+        self.show_scratch(game, practice.book.nodes[0].position.as_ref());
+        self.flipped = color == Color::Black;
+        let settings = PlaySettings { human: color, level: 0, show_evaluation: false };
+        self.play = Some(Play { settings, job: None, error: None, stash, train: None, practice: Some(practice) });
+    }
+
+    /// Runs `f` on the practice with its scratch board, showing any error.
+    fn with_practice(&mut self, f: impl FnOnce(&mut Practice, &rusqlite::Connection, &mut Game, &mut Replay, &mut usize) -> anyhow::Result<()>) {
+        let (Some(play), Some(loaded), Some(replay)) = (&mut self.play, &mut self.loaded, &mut self.replay) else { return };
+        let Some(practice) = &mut play.practice else { return };
+        if let Err(e) = f(practice, &self.db, &mut loaded.game, replay, &mut self.current) {
+            self.error = Some(format!("Move practice: {e}"));
+        }
+        if let Some(name) = practice.sound.take()
+            && self.sounds_enabled
+            && let Some(sound) = NSSound::soundNamed(&NSString::from_str(name))
+        {
+            sound.stop();
+            sound.play();
+        }
+    }
+
+    fn practice_panel(&mut self, ui: &mut egui::Ui) {
+        self.with_practice(|p, _, game, board, at| p.step(game, board, at, Instant::now()));
+        let Some(p) = self.play.as_ref().and_then(|p| p.practice.as_ref()) else { return };
+        section(ui, "Move practice", &p.student.1);
+        let side = if p.color == Color::White { "White" } else { "Black" };
+        ui.label(format!("Playing {side} · {} of {} lines to go", p.todo.len(), p.lines.len()));
+        let your_turn = p.your_turn();
+        ui.label(RichText::new(if p.todo.is_empty() {
+            "All lines done"
+        } else if p.rewinding {
+            "Going back for the next line…"
+        } else if p.expected().is_none() {
+            "Line complete"
+        } else if your_turn {
+            "Your move"
+        } else {
+            "Opponent's move…"
+        }).strong());
+        if !p.feedback.is_empty() {
+            ui.colored_label(if p.missed { RIBBON } else { INK }, &p.feedback);
+        }
+        // After the student's own move, the note on it.
+        if !p.rewinding && p.cards[p.book_at].is_some() {
+            if let Some(text) = p.notes.get(&p.book_at).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                ui.label(RichText::new(text).italics().color(MUTED));
+            }
+        }
+        let show = ui.add_enabled(your_turn, egui::Button::new("Show move")).on_hover_text("Plays the book move; it counts as a mistake").clicked();
+        if !your_turn && !p.todo.is_empty() {
+            ui.ctx().request_repaint_after(p.wait.saturating_duration_since(Instant::now()));
+        }
+        ui.add_space(6.0);
+        let (lines, right, missed) = p.score;
+        ui.label(format!("This session: {lines} lines · {right} moves found · {missed} missed"));
+        let (all, new, due, fix) = practice::tally(&p.cards, &p.record, practice::now());
+        ui.label(format!("This game: {all} moves · {new} never tried · {due} due · {fix} missed before"));
+        if new == 0 && due == 0 {
+            ui.small("Nothing is due, so this is extra practice: right answers don't change the schedule.");
+        }
+        ui.small("Missed moves come back first. Moves you know come back after 1, 3, 7, 16, 35 and 80 days.");
+        if show {
+            self.with_practice(|p, db, game, board, at| p.show_move(db, game, board, at, Instant::now()));
         }
     }
 
@@ -1501,6 +1853,9 @@ impl App {
         self.poll_analysis();
         if self.play.as_ref().is_some_and(|p| p.train.is_some()) {
             return self.train_panel(ui);
+        }
+        if self.practising() {
+            return self.practice_panel(ui);
         }
         let (Some(play), Some(loaded), Some(replay)) = (&mut self.play, &mut self.loaded, &mut self.replay) else { return };
         let mut moved = None;
@@ -1589,6 +1944,7 @@ impl App {
                 && let Some(sound) = match cue {
                     BoardSound::Placement => &self.placement_sound,
                     BoardSound::Capture => &self.capture_sound,
+                    BoardSound::Slide => &self.slide_sound,
                 }
             {
                 if sound.isPlaying() {
@@ -1979,7 +2335,8 @@ impl App {
                                     }
                                 });
                             let main = replay.line(0);
-                            if !main.contains(&self.current) && ui.button("Return to main line").clicked() {
+                            let practising = self.play.as_ref().is_some_and(|p| p.practice.is_some());
+                            if !main.contains(&self.current) && !practising && ui.button("Return to main line").clicked() {
                                 // Back to the game move the side line branched from.
                                 next = self.current;
                                 while !main.contains(&next) {
@@ -1987,7 +2344,9 @@ impl App {
                                 }
                             }
                             self.scrolled_node = Some(self.current);
-                            self.current = next;
+                            if !practising {
+                                self.current = next;
+                            }
                             if let Some(warning) = &replay.warning {
                                 ui.colored_label(Color32::from_rgb(163, 91, 36), warning);
                             }
@@ -2098,6 +2457,7 @@ impl App {
             let (Some(loaded), Some(title)) = (self.loaded.as_ref(), title) else { return };
             let subtitle = match &self.play {
                 Some(play) if play.train.is_some() => "Train on mistakes  ·  find the better move".into(),
+                Some(Play { practice: Some(p), .. }) => format!("Move practice  ·  {} plays {} from memory", p.student.1, if p.color == Color::White { "White" } else { "Black" }),
                 Some(play) => format!("Play vs computer  ·  you play {}", if play.settings.human == Color::White { "White" } else { "Black" }),
                 None if loaded.id < 0 => "Not saved to the library  ·  paste a FEN (⌘V) to set up a position".into(),
                 None => workspace_subtitle(&loaded.game),
@@ -2246,6 +2606,7 @@ impl App {
             };
             let mut drawn = None;
             let mut sketch = None;
+            let mut wipe = false;
             let center = |s: Square| {
                 let (file, rank) = (s.file() as usize, s.rank() as usize);
                 let (col, row) = if self.flipped { (7 - file, rank) } else { (file, 7 - rank) };
@@ -2310,6 +2671,7 @@ impl App {
                     }
                 }
                 if response.clicked() { clicked = Some(square); }
+                wipe |= response.clicked() || response.drag_started_by(primary);
                 let secondary = egui::PointerButton::Secondary;
                 if response.secondary_clicked() { drawn = Some((square, square)); }
                 if let Some(p) = ctx.pointer_interact_pos().filter(|p| squares.contains(*p)) {
@@ -2331,8 +2693,11 @@ impl App {
             for &(piece, from, to, _) in &sliding {
                 draw_piece(piece, center(from) + (center(to) - center(from)) * progress);
             }
+            // A left click or drag on the board wipes this move's drawings, as on a Lichess board.
+            if wipe && let Some(loaded) = &mut self.loaded && loaded.game.drawings.remove(&self.current).is_some() {
+                self.dirty = true;
+            }
             // Drawing the same shape again removes it; a new colour replaces the old one.
-            // Saved with the game per move, so a left click leaves them alone, as in a Lichess study.
             if let Some((from, to)) = drawn && let Some(loaded) = &mut self.loaded {
                 let (from, to) = (u8::from(from), u8::from(to));
                 let drawings = loaded.game.drawings.entry(self.current).or_default();
@@ -2448,6 +2813,7 @@ impl App {
             ui.add_space(8.0);
             // Controls line up under the board's left edge.
             let below = egui::Rect::from_min_max(egui::pos2(cover.left(), ui.cursor().top()), ui.max_rect().max);
+            let practising = self.play.as_ref().is_some_and(|p| p.practice.is_some());
             let mut flip = false;
             ui.scope_builder(egui::UiBuilder::new().max_rect(below), |ui| {
             let line = replay.line(self.current);
@@ -2458,11 +2824,13 @@ impl App {
             let line_length = replay.nodes[last].ply;
             let fen = Fen::from_position(pos,EnPassantMode::Legal).to_string();
             ui.horizontal(|ui| {
+                ui.add_enabled_ui(!practising, |ui| {
                 if ui.add_enabled(self.current>0,egui::Button::new("|←")).on_hover_text("Starting position · Home").clicked() { self.current=0; }
                 if ui.add_enabled(parent.is_some(),egui::Button::new("←")).on_hover_text("Previous move · Left arrow").clicked() { self.current=step_back(replay, self.current, self.play.as_ref().filter(|p| p.train.is_none()).map(|p| p.settings.human)); }
                 ui.label(format!("{move_number} / {line_length}"));
                 if ui.add_enabled(next.is_some(),egui::Button::new("→")).on_hover_text("Next move · Right arrow").clicked() { self.current=next.unwrap_or(self.current); }
                 if ui.add_enabled(self.current!=last,egui::Button::new("→|")).on_hover_text("Last position · End").clicked() { self.current=last; }
+                });
                 // After the controls: `self.flip()` would clash with the borrowed replay.
                 flip = ui.button("Flip").on_hover_text("Flip the board (F)").clicked();
                 if ui.button("Copy FEN").on_hover_text(&fen).clicked() {
@@ -2597,7 +2965,8 @@ impl eframe::App for App {
                 self.play(best);
             }
         }
-        if self.board_editor.is_none() && !self.engine_settings_open && !ctx.wants_keyboard_input()
+        // Practice moves the board itself, so stepping through it is off.
+        if self.board_editor.is_none() && !self.engine_settings_open && !ctx.wants_keyboard_input() && !self.practising()
             && let Some(replay) = &self.replay
         {
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
@@ -2707,7 +3076,7 @@ impl eframe::App for App {
                             self.choose_import(ctx);
                         }
                         if let Some(play) = &self.play {
-                            let label = if play.train.is_some() { "Leave training" } else { "Leave game" };
+                            let label = if play.train.is_some() { "Leave training" } else if play.practice.is_some() { "Leave practice" } else { "Leave game" };
                             if ui.add(egui::Button::new(label).fill(GREEN)).clicked() {
                                 self.leave_play();
                             }
@@ -2718,6 +3087,14 @@ impl eframe::App for App {
                                 .clicked()
                             {
                                 self.play_setup = Some(NEW_PLAY);
+                            }
+                            if ui
+                                .add_enabled(self.replay.as_ref().is_some_and(|r| r.nodes.len() > 1), egui::Button::new("Move practice").fill(GREEN))
+                                .on_hover_text("A student plays this game's lines from memory for the side at the bottom of the board; missed moves come back first")
+                                .on_disabled_hover_text("Open a game or study with moves to practise")
+                                .clicked()
+                            {
+                                self.open_practice_setup();
                             }
                             if ui
                                 .add(egui::Button::new("Train on mistakes").fill(GREEN))
@@ -2831,6 +3208,80 @@ impl eframe::App for App {
                 self.start_training(None);
             } else if cancel || escape {
                 self.train_setup = false;
+            }
+        }
+        if let Some(key) = self.practice_setup.as_ref().and_then(|s| Some((s.student?, self.flipped)))
+            && self.practice_setup.as_ref().is_some_and(|s| s.summary.as_ref().is_none_or(|(k, _)| *k != key))
+        {
+            let summary = self.practice_summary(key.0);
+            if let Some(setup) = &mut self.practice_setup {
+                setup.summary = Some((key, summary));
+            }
+        }
+        let side = if self.practice_color() == Color::White { "White" } else { "Black" };
+        if let Some(setup) = &mut self.practice_setup {
+            let (mut start, mut cancel, mut add) = (false, false, false);
+            egui::Window::new("Move practice")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(format!("The student plays {side}'s moves in this game's lines from memory; the other side is played for them."));
+                    ui.small("Flip the board (F) to practise the other side.");
+                    ui.horizontal(|ui| {
+                        ui.label("Student");
+                        let chosen = setup.students.iter().find(|s| Some(s.0) == setup.student).map_or("Choose a student", |s| s.1.as_str());
+                        egui::ComboBox::from_id_salt("practice-student").width(220.0).selected_text(chosen).show_ui(ui, |ui| {
+                            for (id, name) in &setup.students {
+                                ui.selectable_value(&mut setup.student, Some(*id), name);
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let field = ui.add(egui::TextEdit::singleline(&mut setup.name).hint_text("New student's name").desired_width(220.0));
+                        if setup.students.is_empty() && setup.name.is_empty() {
+                            field.request_focus();
+                        }
+                        add = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        add |= ui.add_enabled(!setup.name.trim().is_empty(), egui::Button::new("+ Add")).clicked();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut setup.most_missed, false, "All lines");
+                        ui.selectable_value(&mut setup.most_missed, true, "Most missed");
+                    });
+                    ui.small(if setup.most_missed {
+                        "Only the lines with a move the student missed before, the move missed most first."
+                    } else {
+                        "Every line with a move due, or every line when nothing is due."
+                    });
+                    if let Some((_, summary)) = setup.summary.as_ref().filter(|_| setup.student.is_some()) {
+                        ui.label(summary);
+                    }
+                    ui.horizontal(|ui| {
+                        start = ui
+                            .add_enabled(setup.student.is_some(), egui::Button::new(RichText::new("Start").color(Color32::WHITE)).fill(RIBBON).stroke(egui::Stroke::new(1.0_f32, RIBBON_LIGHT)))
+                            .clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+            let name = setup.name.trim().to_owned();
+            if add && !name.is_empty() {
+                match library::add_student(&self.db, &name).and_then(|id| Ok((id, library::students(&self.db)?))) {
+                    Ok((id, students)) => {
+                        setup.students = students;
+                        setup.student = Some(id);
+                        setup.name.clear();
+                    }
+                    Err(e) => self.error = Some(format!("Could not add the student: {e}")),
+                }
+            } else if start && let Some(student) = setup.student {
+                let most_missed = setup.most_missed;
+                self.practice_setup = None;
+                NSUserDefaults::standardUserDefaults().setInteger_forKey(student as isize, ns_string!("PracticeStudent"));
+                self.start_practice(student, most_missed);
+            } else if cancel || escape {
+                self.practice_setup = None;
             }
         }
         self.engine_settings(ctx);
@@ -2968,6 +3419,7 @@ impl eframe::App for App {
                     Leave::NewBoard => self.new_board(),
                     Leave::Play(settings) => self.start_play(settings),
                     Leave::Train(game) => self.start_training(game),
+                    Leave::Practice(student, most_missed) => self.start_practice(student, most_missed),
                     Leave::Export(current) => self.export(current),
                     Leave::LibraryFolder => self.choose_library_folder(ctx),
                     Leave::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -3147,6 +3599,8 @@ impl eframe::App for App {
 enum BoardSound {
     Placement,
     Capture,
+    /// A piece pushed back along the board, for a step back.
+    Slide,
 }
 
 impl BoardSound {
@@ -3154,6 +3608,7 @@ impl BoardSound {
         let (bytes, volume): (&[u8], _) = match self {
             Self::Placement => (include_bytes!("../assets/piece-placement.mp3"), 1.0),
             Self::Capture => (include_bytes!("../assets/piece-capture.mp3"), 0.5),
+            Self::Slide => (include_bytes!("../assets/piece-slide.mp3"), 1.0),
         };
         let sound = NSSound::initWithData(NSSound::alloc(), &NSData::with_bytes(bytes))?;
         sound.setVolume(volume);
@@ -3173,6 +3628,9 @@ fn step_back(replay: &Replay, id: usize, human: Option<Color>) -> usize {
 }
 
 fn move_sound(replay: &Replay, previous: usize, current: usize) -> Option<BoardSound> {
+    if replay.nodes.get(previous).and_then(|n| n.parent) == Some(current) {
+        return Some(BoardSound::Slide);
+    }
     let node = &replay.nodes[current];
     node.position.as_ref()?;
     if node.parent != Some(previous) {
@@ -3399,7 +3857,7 @@ impl Sheet<'_> {
                 });
             }
         });
-        let entries = scoresheet(replay);
+        let entries = scoresheet(replay, &self.loaded.notes);
         let height = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
         let cell = Vec2::new(((ui.available_width() - 36.0) / 2.0).floor(), height);
         let mut stripe = false;
@@ -3436,7 +3894,7 @@ impl Sheet<'_> {
                 }
                 Entry::Comment(id) => {
                     egui::Frame::new().inner_margin(egui::Margin { left: 30, right: 4, top: 1, bottom: 3 }).show(ui, |ui| {
-                        self.comments(ui, id);
+                        self.note(ui, id);
                     });
                 }
                 Entry::Branches(parent, skip) => self.branches(ui, parent, skip, 1),
@@ -3534,7 +3992,7 @@ impl Sheet<'_> {
                     loop {
                         let rect = self.token(ui, id, numbered, None);
                         tick.get_or_insert(rect.center().y);
-                        numbered = self.comments(ui, id);
+                        numbered = self.note(ui, id);
                         // Moves branching off here are shown right after this one, before the line goes on.
                         if id != start && replay.nodes[replay.nodes[id].parent.unwrap()].children.len() > 1 {
                             return Some(id);
@@ -3554,14 +4012,11 @@ impl Sheet<'_> {
         tick.unwrap_or_default()
     }
 
-    /// The PGN's comments after a move, in the reader's grey; returns whether there were any.
-    fn comments(&self, ui: &mut egui::Ui, id: usize) -> bool {
-        let mut any = false;
-        for text in self.replay.comments(id) {
-            ui.label(RichText::new(text).size(12.5).italics().color(MUTED));
-            any = true;
-        }
-        any
+    /// The note after a move, the PGN's comments among it, in the reader's grey; returns whether there was one.
+    fn note(&self, ui: &mut egui::Ui, id: usize) -> bool {
+        let Some(text) = self.loaded.notes.get(&id).map(|n| n.trim()).filter(|n| !n.is_empty()) else { return false };
+        ui.label(RichText::new(text).size(12.5).italics().color(MUTED));
+        true
     }
 
     /// A clickable move with its mark, tag and note signs: in a scoresheet `cell`, or inline in a side line with its
@@ -3569,7 +4024,6 @@ impl Sheet<'_> {
     fn token(&mut self, ui: &mut egui::Ui, id: usize, numbered: bool, cell: Option<Vec2>) -> egui::Rect {
         let replay = self.replay;
         let node = &replay.nodes[id];
-        let note = self.loaded.notes.get(&id).map(|n| n.trim()).filter(|n| !n.is_empty()).map(str::to_owned);
         let tag = self.loaded.game.position_labels.get(&id).and_then(|t| t.first()).cloned();
         // Your mark, else the PGN's, else the game review's verdict, as on Lichess; a removed mark hides all.
         let game = &self.loaded.game;
@@ -3608,14 +4062,11 @@ impl Sheet<'_> {
         if let Some((symbol, color, _)) = glyph {
             add(&mut job, RichText::new(symbol).size(size).strong().color(color));
         }
-        // A diamond in the position's tag colour, then a dot for a note.
+        // A diamond in the position's tag colour; notes show under their moves.
         let mut signs = egui::text::LayoutJob::default();
         let target = if side { &mut job } else { &mut signs };
         if let Some(tag) = &tag {
             add(target, RichText::new(" ◆").size(9.0).color(tag_color(tag)));
-        }
-        if note.is_some() {
-            add(target, RichText::new(" •").color(RIBBON));
         }
         // The clock left after the move, as Lichess exports record it; the hour goes while it is zero.
         if let Some(clock) = replay.command(id, "clk").filter(|_| !side) {
@@ -3625,7 +4076,7 @@ impl Sheet<'_> {
         if let Some(cell) = cell {
             button = button.min_size(cell).right_text(signs);
         }
-        // Hovering shows the position after the move, and its note, without leaving the current move.
+        // Hovering shows the position after the move without leaving the current move.
         let response = ui.add_enabled(node.position.is_some(), button).on_disabled_hover_text("This move from the PGN is illegal here");
         let response = match &node.position {
             Some(position) => response.on_hover_ui(|ui| {
@@ -3633,10 +4084,6 @@ impl Sheet<'_> {
                 ui.label(RichText::new(replay.label(id)).strong());
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(184.0), egui::Sense::hover());
                 mini_board(ui.painter(), self.cloth, self.art, rect, position.board(), self.flipped);
-                if let Some(note) = &note {
-                    let preview: String = note.chars().take(280).collect();
-                    ui.label(if preview.len() < note.len() { format!("{preview}…") } else { preview });
-                }
             }),
             None => response,
         };
@@ -3710,15 +4157,15 @@ impl Sheet<'_> {
     }
 }
 
-/// The scoresheet's rows, with the comments and side lines that break them, for the game's main line.
-fn scoresheet(replay: &Replay) -> Vec<Entry> {
+/// The scoresheet's rows, with the notes and side lines that break them, for the game's main line.
+fn scoresheet(replay: &Replay, notes: &crate::pgn::Notes) -> Vec<Entry> {
     let mut main = replay.line(0);
     // Analysis played on from the game's last move continues the columns, so a fresh board's moves are not a side line.
     while let Some(next) = replay.next(*main.last().unwrap()) {
         main.push(next);
     }
     let last = *main.last().unwrap();
-    let commented = |id: usize| replay.comments(id).next().is_some();
+    let commented = |id: usize| notes.get(&id).is_some_and(|n| !n.trim().is_empty());
     let mut entries = Vec::new();
     if commented(0) {
         entries.push(Entry::Comment(0));
@@ -3831,15 +4278,104 @@ mod tests {
     use crate::pgn::Token;
 
     #[test]
+    fn practice_counts_a_miss_once_then_goes_back_for_it_and_on_to_new_lines() {
+        let pgn = "1. e4 e5 (1... c5 2. Nf3) 2. Nf3 (2. Bc4) Nc6 3. Bc4 *";
+        let book = pgn_reader::Reader::new(pgn.as_bytes()).read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap().replay().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = library::open(&dir.path().join("db")).unwrap();
+        let anna = library::add_student(&db, "Anna").unwrap();
+        let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false);
+        assert_eq!(p.lines.len(), 3);
+        let mut game = Game::default();
+        let mut board = game.replay().unwrap();
+        let mut at = 0;
+        // Each step is a few seconds on, past any wait.
+        let mut clock = Instant::now();
+        macro_rules! step { () => {{ clock += Duration::from_secs(5); p.step(&mut game, &mut board, &mut at, clock).unwrap() }} }
+        macro_rules! try_move { ($san:expr) => {{
+            let movement = $san.parse::<shakmaty::san::San>().unwrap().to_move(board.nodes[at].position.as_ref().unwrap()).unwrap();
+            p.try_move(&db, &mut game, &mut board, &mut at, movement, clock).unwrap();
+        }} }
+        let shown = |board: &Replay, at: usize| board.nodes[at].san.clone();
+
+        step!();
+        assert!(p.your_turn());
+        try_move!("d4");
+        try_move!("d4");
+        assert_eq!((at, p.score), (0, (0, 0, 1)), "a wrong move stays off the board and counts once");
+        assert_eq!(p.sound.take(), Some("Basso"));
+        try_move!("e4");
+        step!();
+        assert_eq!(shown(&board, at), "e5", "the opponent answers from the book");
+        try_move!("Bc4");
+        assert_eq!((shown(&board, at).as_str(), p.score), ("e5", (0, 0, 1)), "another line's move is not a mistake");
+        assert!(p.feedback.contains("in the book too"));
+        p.sound = None;
+        try_move!("Nf3");
+        step!();
+        try_move!("Bc4");
+        assert!(p.expected().is_none() && p.feedback.starts_with("Line complete — 1 mistake"));
+        assert_eq!(p.sound, None, "no cheer for a line with a mistake");
+
+        // The missed 1.e4 is due again, so the next line (2.Bc4) goes all the way back for it.
+        step!();
+        assert_eq!((p.line, p.score.0), (1, 1));
+        while p.rewinding {
+            step!();
+        }
+        assert_eq!(at, 0);
+        try_move!("e4");
+        step!();
+        try_move!("Bc4");
+        assert_eq!((p.score, p.sound.take()), ((2, 4, 1), Some("Glass")));
+        assert_eq!(board.nodes[board.nodes[1].children[0]].children.len(), 2, "the second line is a variation on the practice board");
+
+        // Now the Sicilian: nothing in it is due before 1...c5, so it goes back only to 1.e4.
+        step!();
+        assert_eq!(p.line, 2);
+        while p.rewinding {
+            step!();
+        }
+        assert_eq!(shown(&board, at), "e4");
+        step!();
+        assert_eq!(shown(&board, at), "c5");
+        assert!(p.your_turn());
+
+        let record = library::practice_record(&db, anna).unwrap();
+        assert_eq!(record.len(), 4);
+        let e4 = record.iter().find(|(k, _)| k.1 == "e2e4").unwrap().1;
+        assert_eq!((e4.mistakes, e4.level, e4.reviews), (1, 1, 2), "missed once, then right on the next line");
+
+        // The Sicilian is done; the main line, where 1.e4 was missed, comes back once more, then all is done.
+        try_move!("Nf3");
+        assert_eq!(p.todo, [0]);
+        step!();
+        while p.rewinding {
+            step!();
+        }
+        step!();
+        try_move!("Nf3");
+        step!();
+        try_move!("Bc4");
+        assert!(p.todo.is_empty() && p.feedback.starts_with("All lines done"));
+        let done = (p.line, at, board.nodes.len());
+        step!();
+        step!();
+        assert_eq!((p.line, at, board.nodes.len()), done, "nothing goes on once every line is done");
+    }
+
+    #[test]
     fn scoresheet_breaks_rows_for_side_lines_and_comments_and_continues_into_analysis() {
         // 1. e4 (1. d4) e5 (1... c5 2. Nf3) 2. Nf3 {Develops.} Nc6, then the reader's 3. Bb5.
         let m = |san: &str| Token::Move(san.into());
         let mut game = Game::default();
         game.tokens = vec![m("e4"), Token::Open, m("d4"), Token::Close, m("e5"), Token::Open, m("c5"), m("Nf3"), Token::Close, m("Nf3"), Token::Comment("Develops.".into()), m("Nc6")];
         game.study.push(crate::pgn::StudyMove { parent: 4, san: "Bb5".into() });
+        let mut notes = crate::pgn::Notes::new();
+        game.move_comments_into(&mut notes);
         let replay = game.replay().unwrap();
         assert_eq!(
-            scoresheet(&replay),
+            scoresheet(&replay, &notes),
             [
                 Entry::Row(1, Some(1), None),
                 Entry::Branches(0, Some(1)),
@@ -3963,7 +4499,7 @@ mod tests {
     }
 
     #[test]
-    fn sounds_follow_single_forward_moves() {
+    fn sounds_follow_single_moves_forward_and_back() {
         let game = pgn_reader::Reader::new(include_str!("../fixtures/sample.pgn").as_bytes())
             .read_game(&mut crate::pgn::Parser)
             .unwrap()
@@ -3987,13 +4523,14 @@ mod tests {
             move_sound(&replay, line[32], line[33]),
             Some(BoardSound::Placement)
         );
-        assert_eq!(move_sound(&replay, line[1], line[0]), None);
+        assert_eq!(move_sound(&replay, line[1], line[0]), Some(BoardSound::Slide));
+        assert_eq!(move_sound(&replay, line[2], line[0]), None);
         assert_eq!(move_sound(&replay, line[0], line[2]), None);
     }
 
     #[test]
     fn bundled_board_recordings_decode() {
-        for cue in [BoardSound::Placement, BoardSound::Capture] {
+        for cue in [BoardSound::Placement, BoardSound::Capture, BoardSound::Slide] {
             let sound = cue.load().expect("embedded chess recording should decode");
             let duration = sound.duration();
             assert!(duration > 0.0 && duration < 0.4);

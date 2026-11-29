@@ -367,6 +367,28 @@ impl Game {
         Ok(positions)
     }
 
+    /// Moves the PGN comments' text into the reader's notes, ahead of any note already there, so each move has one
+    /// editable note; export writes it back as a comment. `[%…]` commands stay in the moves. A game that cannot be
+    /// replayed keeps its comments, as its export writes them from the moves.
+    pub fn move_comments_into(&mut self, notes: &mut Notes) {
+        let Ok(replay) = self.replay() else { return };
+        for id in 0..replay.nodes.len() {
+            let text = replay.comments(id).collect::<Vec<_>>().join("\n\n");
+            if text.is_empty() {
+                continue;
+            }
+            let note = notes.entry(id).or_default();
+            *note = if note.trim().is_empty() { text } else { format!("{text}\n\n{note}") };
+        }
+        self.tokens.retain_mut(|t| match t {
+            Token::Comment(c) => {
+                *c = split_commands(c).1;
+                !c.is_empty()
+            }
+            _ => true,
+        });
+    }
+
     /// A review from the `[%eval]` values the PGN's main line carries, as Lichess exports have; see `engine::pgn_report`.
     pub fn pgn_review(&self) -> Option<crate::engine::Report> {
         if !self.tokens.iter().any(|t| matches!(t, Token::Comment(c) if c.contains("[%eval "))) {
@@ -520,15 +542,19 @@ pub struct Replay {
     game_len: usize,
 }
 
-/// A comment without its `[%…]` commands (clocks, evaluations, drawings), trimmed; an unclosed one stays.
-fn without_commands(comment: &str) -> String {
-    let (mut text, mut rest) = (String::new(), comment);
-    while let Some((before, after)) = rest.split_once("[%").and_then(|(b, a)| Some((b, a.split_once(']')?.1))) {
+/// A comment's text and its `[%…]` commands (clocks, evaluations, drawings), each trimmed; an unclosed one stays text.
+fn split_commands(comment: &str) -> (String, String) {
+    let (mut text, mut commands, mut rest) = (String::new(), String::new(), comment);
+    while let Some((before, command, after)) = rest.split_once("[%").and_then(|(b, a)| {
+        let (command, after) = a.split_once(']')?;
+        Some((b, command, after))
+    }) {
         text.push_str(before);
+        commands.push_str(&format!("[%{command}] "));
         rest = after;
     }
     text.push_str(rest);
-    text.trim().to_owned()
+    (text.trim().to_owned(), commands.trim_end().to_owned())
 }
 
 /// Writes the moves after `node` as PGN tokens, `order`'s first child continuing and the rest as variations, and numbers
@@ -629,7 +655,7 @@ impl Replay {
     /// The move's PGN comments as the reader sees them: without `[%…]` commands, and none that held only commands.
     pub fn comments(&self, id: usize) -> impl Iterator<Item = String> + '_ {
         self.nodes[id].annotations.iter().filter_map(|t| match t {
-            Token::Comment(c) => Some(without_commands(c)).filter(|c| !c.is_empty()),
+            Token::Comment(c) => Some(split_commands(c).0).filter(|c| !c.is_empty()),
             _ => None,
         })
     }
@@ -977,6 +1003,23 @@ mod tests {
     }
 
     #[test]
+    fn comments_become_notes_and_commands_stay() {
+        let mut game = parse("{ Intro } 1. e4 { Best by test [%clk 0:29:54] } e5 { [%eval 0.2] } ( 1... c5 { Sicilian } ) *");
+        let mut notes = Notes::from([(1, "mine".into())]);
+        game.move_comments_into(&mut notes);
+        let c5 = game.replay().unwrap().nodes[1].children[1];
+        assert_eq!(notes, Notes::from([(0, "Intro".into()), (1, "Best by test\n\nmine".into()), (c5, "Sicilian".into())]));
+        let replay = game.replay().unwrap();
+        assert_eq!((replay.command(1, "clk"), replay.command(2, "eval")), (Some("0:29:54"), Some("0.2")));
+        assert!((0..replay.nodes.len()).all(|id| replay.comments(id).next().is_none()));
+        // Exported and opened again, the notes come back the same.
+        let mut again = parse(&game.export(&notes).unwrap());
+        let mut reopened = Notes::new();
+        again.move_comments_into(&mut reopened);
+        assert_eq!(reopened, notes);
+    }
+
+    #[test]
     fn lichess_evaluations_and_clocks() {
         // Lichess writes the evaluation and clock in one comment or several, and leaves the mating move unevaluated.
         let game = parse("1. e4 { [%eval 0.18] [%clk 0:29:54] } e5 { [%eval 0.2] } { Book. } { [%clk 0:30:11] } 2. Qh5 { [%eval #-3] } Ke7 { [%eval #1] } 3. Qxe5# { [%clk 1:02:03.5] } 1-0");
@@ -984,7 +1027,7 @@ mod tests {
         assert_eq!((replay.command(1, "clk"), replay.command(2, "clk"), replay.command(3, "clk")), (Some("0:29:54"), Some("0:30:11"), None));
         assert_eq!(replay.comments(1).count(), 0);
         assert_eq!(replay.comments(2).collect::<Vec<_>>(), ["Book."]);
-        assert_eq!(without_commands("a [%cal Ge2e4] b [%unclosed"), "a  b [%unclosed");
+        assert_eq!(split_commands("a [%cal Ge2e4] b [%unclosed"), ("a  b [%unclosed".into(), "[%cal Ge2e4]".into()));
         let report = game.pgn_review().unwrap();
         let summary: Vec<_> = report.moves.iter().map(|m| (m.node, m.score.as_str(), m.quality)).collect();
         use crate::engine::Quality::*;

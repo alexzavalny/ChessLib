@@ -3,6 +3,7 @@ mod cli;
 mod engine;
 mod library;
 mod pgn;
+mod practice;
 
 /// ~/Library/Application Support/ChessLib: the default library, and the library `chesslib library use` remembers.
 fn support_dir() -> std::path::PathBuf {

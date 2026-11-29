@@ -39,7 +39,15 @@ pub fn open(path: &Path) -> Result<Connection> {
         -- Tags on a game (node NULL) or one of its positions; an index of the game JSON, rewritten by save().
         CREATE TABLE IF NOT EXISTS labels (game INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE, node INTEGER, name TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS labels_name ON labels(name, game);
-        CREATE INDEX IF NOT EXISTS labels_game ON labels(game);")?;
+        CREATE INDEX IF NOT EXISTS labels_game ON labels(game);
+        -- Move practice: each student's record for a move (UCI) they should find in a position (EPD).
+        CREATE TABLE IF NOT EXISTS students (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+        CREATE TABLE IF NOT EXISTS practice (
+            student INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+            position TEXT NOT NULL, move TEXT NOT NULL,
+            level INTEGER NOT NULL, due INTEGER NOT NULL, mistakes INTEGER NOT NULL, reviews INTEGER NOT NULL,
+            PRIMARY KEY (student, position, move)
+        );")?;
     // Nested folders; each game sits in at most one. Checks the column, not user_version, which older builds reset to 1.
     if db.query_row("SELECT count(*) FROM pragma_table_info('games') WHERE name='folder'", [], |r| r.get::<_, i64>(0))? == 0 {
         db.execute_batch("BEGIN;
@@ -291,12 +299,9 @@ pub fn load(db: &Connection, id: i64) -> Result<Loaded> {
     if game.review.is_none() {
         game.review = game.pgn_review();
     }
-    Ok(Loaded {
-        id,
-        game,
-        notes: serde_json::from_str(&notes)?,
-        starred,
-    })
+    let mut notes = serde_json::from_str(&notes)?;
+    game.move_comments_into(&mut notes);
+    Ok(Loaded { id, game, notes, starred })
 }
 /// Removes a game with its notes and analysis; the search index follows via the games_ad trigger.
 pub fn delete(db: &Connection, id: i64) -> Result<()> {
@@ -365,6 +370,32 @@ pub fn mistakes(db: &Connection, game: Option<i64>, player: &str) -> Result<Vec<
         }
     }
     Ok(puzzles)
+}
+pub fn students(db: &Connection) -> Result<Vec<(i64, String)>> {
+    Ok(db
+        .prepare("SELECT id, name FROM students ORDER BY name COLLATE NOCASE")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+/// Adds a student, or finds the one already called `name` (ignoring case).
+pub fn add_student(db: &Connection, name: &str) -> Result<i64> {
+    db.execute("INSERT OR IGNORE INTO students(name) VALUES(?)", [name])?;
+    Ok(db.query_row("SELECT id FROM students WHERE name = ?", [name], |r| r.get(0))?)
+}
+pub fn practice_record(db: &Connection, student: i64) -> Result<std::collections::HashMap<crate::practice::Key, crate::practice::Card>> {
+    Ok(db
+        .prepare("SELECT position, move, level, due, mistakes, reviews FROM practice WHERE student = ?")?
+        .query_map([student], |r| {
+            Ok(((r.get(0)?, r.get(1)?), crate::practice::Card { level: r.get(2)?, due: r.get(3)?, mistakes: r.get(4)?, reviews: r.get(5)? }))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub fn save_practice(db: &Connection, student: i64, key: &crate::practice::Key, card: &crate::practice::Card) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO practice(student, position, move, level, due, mistakes, reviews) VALUES(?, ?, ?, ?, ?, ?, ?)",
+        params![student, key.0, key.1, card.level, card.due, card.mistakes, card.reviews],
+    )?;
+    Ok(())
 }
 pub fn last_id(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT coalesce(max(id), 0) FROM games", [], |r| r.get(0))?)
@@ -596,6 +627,20 @@ pub fn start_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn students_keep_their_own_practice_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("db")).unwrap();
+        let anna = add_student(&db, "Anna").unwrap();
+        assert_eq!(add_student(&db, "anna").unwrap(), anna, "names are matched without case");
+        let ben = add_student(&db, "Ben").unwrap();
+        let key = ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -".to_owned(), "e2e4".to_owned());
+        let card = crate::practice::Card { level: 2, due: 99, mistakes: 1, reviews: 3 };
+        save_practice(&db, anna, &key, &card).unwrap();
+        assert_eq!(practice_record(&db, anna).unwrap().get(&key), Some(&card));
+        assert!(practice_record(&db, ben).unwrap().is_empty());
+        assert_eq!(students(&db).unwrap(), [(anna, "Anna".to_owned()), (ben, "Ben".to_owned())]);
+    }
     #[test]
     fn delete_removes_game_from_search() {
         let dir = tempfile::tempdir().unwrap();
