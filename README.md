@@ -127,6 +127,30 @@ For a complete backup, quit the app and copy the database. While the app is runn
 
 </details>
 
+## Keyboard shortcuts
+
+Hover a button to see its shortcut. A shortcut works while its button is on screen and enabled.
+
+| Keys | Action |
+| --- | --- |
+| ⌘O / ⌘N / ⌘S / ⌘P | Import PGN / New board / Save / Jump to a game |
+| ⇧⌘S | Save to library (unsaved board) |
+| ⌘E / ⇧⌘E | Export game / Export results |
+| ⌘B / ⌘D | Board editor / Favourite |
+| ⇧⌘F | Copy FEN |
+| ⇧⌘N | New top-level folder |
+| ⌘[ / ⌘] | Previous / next page of the library list; ⌘] is also Next puzzle in training |
+| P / ⌘M / ⌘T | Play vs computer / Move practice / Train on mistakes |
+| ⌘L | Leave the game, practice or training |
+| ⌘I | Show move (practice) / Show answer (training) |
+| ⌘T | Try again (training, play) |
+| ⌘R / ⇧⌘R | Analyze 3 s / Analyze whole game |
+| ⌘. | Stop analysis, game review or import |
+| ⌘, | Stockfish settings |
+| L / Space | Continuous analysis / Play best |
+| F | Flip the board |
+| ← → / Home ↑ / End ↓ | Previous / next move, start, end of line |
+
 ## Command line for scripts and agents
 
 The app binary is also a command-line tool. With arguments, it works on the library instead of opening a window: importing and exporting PGN, listing and searching games, editing headers, favourites, folders, tags, notes, move marks, bookmarks, drawings and added variations. Analysis and play against Stockfish are app-only. Every command prints one line of JSON, except `games export` without `--out`, which prints PGN. Errors go to standard error with exit status 1. Flags a command does not take are rejected before anything changes.

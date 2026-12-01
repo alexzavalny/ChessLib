@@ -808,7 +808,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Folders").small().color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("+ New").on_hover_text("New top-level folder").clicked() {
+                if keyed(ui.small_button("+ New"), CMD_SHIFT, egui::Key::N, "New top-level folder") {
                     action = Some(Action::New(None));
                 }
             });
@@ -1428,20 +1428,12 @@ impl App {
                 if paginated {
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    self.cursors.len() > 1 && !self.searching,
-                                    egui::Button::new("← Back"),
-                                )
-                                .clicked()
-                            {
+                            if keyed(ui.add_enabled(self.cursors.len() > 1 && !self.searching, egui::Button::new("← Back")), CMD, egui::Key::OpenBracket, "") {
                                 self.cursors.pop();
                                 self.refresh(false);
                             }
                             ui.small(format!("Page {}", self.cursors.len()));
-                            if ui
-                                .add_enabled(more && !self.searching, egui::Button::new("Next →"))
-                                .clicked()
+                            if keyed(ui.add_enabled(more && !self.searching, egui::Button::new("Next →")), CMD, egui::Key::CloseBracket, "")
                                 && let Some(last) = self.page.as_ref().and_then(|p| p.rows.last())
                             {
                                 self.cursors.push(last.id);
@@ -1776,9 +1768,9 @@ impl App {
         }
         let (mut retry, mut next) = (false, false);
         ui.horizontal_wrapped(|ui| {
-            retry = ui.add_enabled(self.current != 0, egui::Button::new("Try again")).clicked();
-            revealed |= ui.add_enabled(!revealed, egui::Button::new("Show answer")).clicked();
-            next = ui.button(if index + 1 < total { "Next puzzle" } else { "Finish" }).clicked();
+            retry = keyed(ui.add_enabled(self.current != 0, egui::Button::new("Try again")), CMD, egui::Key::T, "");
+            revealed |= keyed(ui.add_enabled(!revealed, egui::Button::new("Show answer")), CMD, egui::Key::I, "");
+            next = keyed(ui.button(if index + 1 < total { "Next puzzle" } else { "Finish" }), CMD, egui::Key::CloseBracket, "");
         });
         train.revealed = revealed;
         ui.small("Moves are checked against the review's best move; another strong move may also hold.");
@@ -1906,48 +1898,102 @@ impl App {
 
     fn practice_panel(&mut self, ui: &mut egui::Ui) {
         self.with_practice(|p, _, game, board, at| p.step(game, board, at, Instant::now()));
-        let Some(p) = self.play.as_ref().and_then(|p| p.practice.as_ref()) else { return };
-        section(ui, "Move practice", &p.student.1);
-        let side = if p.color == Color::White { "White" } else { "Black" };
-        ui.label(format!("Playing {side} · {} of {} lines to go", p.todo.len(), p.lines.len()));
+        let Some(p) = self.play.as_ref().and_then(|p| p.practice.as_ref()) else {
+            return;
+        };
+        let side = if p.color == Color::White {
+            "White"
+        } else {
+            "Black"
+        };
+        let (remaining, total) = (p.todo.len(), p.lines.len());
         let your_turn = p.your_turn();
-        ui.label(RichText::new(if p.todo.is_empty() {
+        let has_hint = p.hint().is_some();
+        let status = if remaining == 0 {
             "All lines done"
         } else if p.rewinding {
             "Going back for the next line…"
         } else if p.expected().is_none() {
             "Line complete"
-        } else if your_turn && p.hint().is_some() {
+        } else if has_hint {
             "New move: follow the arrow"
         } else if your_turn {
             "Your move"
         } else {
             "Opponent's move…"
-        }).strong());
-        if !p.feedback.is_empty() {
-            ui.colored_label(if p.missed { RIBBON } else { INK }, &p.feedback);
+        };
+        if !your_turn && remaining != 0 {
+            ui.ctx()
+                .request_repaint_after(p.wait.saturating_duration_since(Instant::now()));
         }
-        // After the student's own move, the note on it.
-        if !p.rewinding && p.cards[p.book_at].is_some() {
-            if let Some(text) = p.notes.get(&p.book_at).map(|n| n.trim()).filter(|n| !n.is_empty()) {
-                ui.label(RichText::new(text).italics().color(MUTED));
-            }
-        }
-        let show = ui.add_enabled(your_turn && p.hint().is_none(), egui::Button::new("Show move")).on_hover_text("Plays the book move; it counts as a mistake").clicked();
-        if !your_turn && !p.todo.is_empty() {
-            ui.ctx().request_repaint_after(p.wait.saturating_duration_since(Instant::now()));
-        }
-        ui.add_space(6.0);
-        let (lines, right, missed) = p.score;
-        ui.label(format!("This session: {lines} lines · {right} moves found · {missed} missed"));
+        let (lines, found, missed) = p.score;
         let (all, new, due, fix) = practice::tally(&p.cards, &p.record, practice::now());
-        ui.label(format!("This game: {all} moves · {new} never tried · {due} due · {fix} missed before"));
-        if new == 0 && due == 0 {
-            ui.small("Nothing is due, so this is extra practice: right answers don't change the schedule.");
-        }
-        ui.small("A new move is shown with an arrow, then the line goes again without it. Missed moves come back first. Moves you know come back after 1, 3, 7, 16, 35 and 80 days.");
+        ui.add_space(6.0);
+        let show = egui::Frame::new()
+            .fill(Color32::from_rgb(251, 246, 239))
+            .stroke(egui::Stroke::new(1.0_f32, PRACTICE_RULE))
+            .corner_radius(14)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                practice_header(ui, &self.piece_art, &p.student.1);
+                ui.horizontal(|ui| {
+                    PracticeIcon::Target.show(ui, 18.0, MUTED);
+                    ui.add(egui::Label::new(format!("Playing {side} · {remaining} of {total} lines to go")).wrap());
+                });
+                practice_progress(ui, remaining, total);
+                ui.add_space(3.0);
+                let show = practice_action(ui, status, remaining != 0 && your_turn && !has_hint);
+                if !p.feedback.is_empty() {
+                    ui.colored_label(if p.missed { RIBBON } else { INK }, &p.feedback);
+                }
+                // After the student's own move, the note on it.
+                if !p.rewinding && p.cards[p.book_at].is_some()
+                    && let Some(text) = p.notes.get(&p.book_at).map(|n| n.trim()).filter(|n| !n.is_empty())
+                {
+                    ui.label(RichText::new(text).italics().color(MUTED));
+                }
+                let session = |ui: &mut egui::Ui| practice_stat(
+                    ui, PracticeIcon::Layers, "This session",
+                    format!("{lines} lines · {found} moves"), format!("{missed} missed"),
+                );
+                let game = |ui: &mut egui::Ui| practice_stat(
+                    ui, PracticeIcon::Gamepad, "This game",
+                    format!("{all} moves"), format!("{new} never tried · {due} due · {fix} missed before"),
+                );
+                ui.add_space(2.0);
+                if ui.available_width() >= 230.0 {
+                    ui.columns_const(|[left, right]| {
+                        let (mut session, mut game) = (session(left), game(right));
+                        let bottom = session.content_ui.min_rect().bottom().max(game.content_ui.min_rect().bottom());
+                        session.content_ui.expand_to_include_y(bottom);
+                        game.content_ui.expand_to_include_y(bottom);
+                        session.end(left);
+                        game.end(right);
+                    });
+                } else {
+                    session(ui).end(ui);
+                    game(ui).end(ui);
+                }
+                egui::Frame::new().fill(Color32::from_rgb(242, 233, 227))
+                    .corner_radius(10).inner_margin(10).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            PracticeIcon::Info.show(ui, 18.0, MUTED);
+                            ui.vertical(|ui| {
+                                if new == 0 && due == 0 {
+                                    ui.label(RichText::new("Nothing is due, so this is extra practice: right answers don't change the schedule.").size(12.0).strong());
+                                }
+                                ui.label(RichText::new("A new move is shown with an arrow, then the line goes again without it. Missed moves come back first. Moves you know come back after 1, 3, 7, 16, 35 and 80 days.").size(12.0));
+                            });
+                        });
+                    });
+                show
+            }).inner;
         if show {
-            self.with_practice(|p, db, game, board, at| p.show_move(db, game, board, at, Instant::now()));
+            self.with_practice(|p, db, game, board, at| {
+                p.show_move(db, game, board, at, Instant::now())
+            });
         }
     }
 
@@ -2026,7 +2072,7 @@ impl App {
         }
         if let Some(error) = play.error.clone() {
             ui.colored_label(Color32::DARK_RED, error);
-            if ui.button("Try again").clicked() {
+            if keyed(ui.button("Try again"), CMD, egui::Key::T, "") {
                 play.error = None;
             }
         }
@@ -2146,7 +2192,7 @@ impl App {
             ui.spacing_mut().button_padding = Vec2::new(6.0, 5.0);
             ui.label(RichText::new("Stockfish").strong());
             if ui.add_enabled(self.engine_path.is_some(), |ui: &mut egui::Ui| analysis_toggle(ui, &mut self.continuous))
-                .on_hover_text("Continuous analysis (L)")
+                .on_hover_text("Continuous analysis · L")
                 .changed()
             {
                 self.analysis = None;
@@ -2154,19 +2200,17 @@ impl App {
                 self.analysis_error = None;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let settings = ui.button("⚙").on_hover_text("Stockfish settings");
+                let settings = ui.button("⚙");
                 settings.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Stockfish settings"));
-                if settings.clicked() {
+                if keyed(settings, CMD, egui::Key::Comma, "Stockfish settings") {
                     self.engine_settings_open = true;
                 }
-                if ui
-                    .add_enabled(
-                        available && self.review_job.is_none(),
-                        egui::Button::new("Analyze 3 s"),
-                    )
-                    .on_hover_text("Analyze this position once for three seconds")
-                    .clicked()
-                {
+                if keyed(
+                    ui.add_enabled(available && self.review_job.is_none(), egui::Button::new("Analyze 3 s")),
+                    CMD,
+                    egui::Key::R,
+                    "Analyze this position once for three seconds",
+                ) {
                     self.continuous = false;
                     drop(self.analysis.take());
                     self.lines.clear();
@@ -2189,13 +2233,14 @@ impl App {
                 if let Some(best) = self.lines.first().and_then(|e| e.best)
                     && ui
                         .add_enabled(!self.loading, egui::Button::new("Play best"))
+                        .on_hover_text("Space")
                         .clicked()
                 {
                     self.play(best);
                 }
                 if self.analysis.is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Stop").clicked() {
+                        if keyed(ui.button("Stop"), CMD, egui::Key::Period, "") {
                             self.continuous = false;
                             self.analysis = None;
                             self.lines.clear();
@@ -2299,18 +2344,17 @@ impl App {
                 egui::ProgressBar::new(done as f32 / total.max(1) as f32)
                     .text(format!("{done} / {total} positions")),
             );
-            if ui.button("Stop game review").clicked() {
+            if keyed(ui.button("Stop game review"), CMD, egui::Key::Period, "") {
                 self.review_job = None;
                 self.review_error =
                     Some("Review stopped. Any previous completed report is kept.".into());
             }
-        } else if ui
-            .add_enabled(
-                self.loaded.is_some() && !self.loading && self.engine_path.is_some(),
-                egui::Button::new("Analyze whole game"),
-            )
-            .clicked()
-        {
+        } else if keyed(
+            ui.add_enabled(self.loaded.is_some() && !self.loading && self.engine_path.is_some(), egui::Button::new("Analyze whole game")),
+            CMD_SHIFT,
+            egui::Key::R,
+            "",
+        ) {
             self.analysis = None;
             self.review_error = None;
             match self.loaded.as_ref().unwrap().game.mainline_positions() {
@@ -2397,9 +2441,20 @@ impl App {
                     ui.painter().vline(rect.left() + 0.5 + i as f32, rect.y_range(), egui::Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)));
                 }
                 ribbon(ui.painter(), &cloth, rect.right() - 46.0, rect.top(), Vec2::new(18.0, 52.0));
-                egui::ScrollArea::vertical()
-                    .id_salt("study-desk")
+                let practising = self.practising();
+                let scroll = egui::ScrollArea::vertical();
+                // Each practice session opens at the top, even if the study desk was scrolled.
+                let scroll = if practising {
+                    scroll.id_salt(("practice-desk", self.load_seq))
+                } else {
+                    scroll.id_salt("study-desk")
+                };
+                scroll
                     .show(ui, |ui| {
+                        if practising {
+                            self.play_panel(ui, ctx);
+                            ui.add_space(6.0);
+                        }
                         ui.label(RichText::new("STUDY DESK").size(11.0).strong().color(GREEN));
                         ui.heading("Moves & notes");
                         if self.loaded.is_none() {
@@ -2410,7 +2465,6 @@ impl App {
                         }
                         let mut rebuild = false;
                         let editable = self.play.is_none();
-                        let practising = self.play.as_ref().is_some_and(|p| p.practice.is_some());
                         if let Some(replay) = &self.replay {
                             let mut next = self.current;
                             egui::ScrollArea::vertical()
@@ -2470,9 +2524,7 @@ impl App {
                             // Node numbers may have changed, so the board does not glide or click from the old number.
                             self.board_position = Some((loaded.id, self.current));
                         }
-                        if self.play.is_some() {
-                            self.play_panel(ui, ctx);
-                        } else {
+                        if self.play.is_none() {
                             let title = self
                                 .replay
                                 .as_ref()
@@ -2530,6 +2582,8 @@ impl App {
                             }
                             self.engine_panel(ui, ctx);
                             self.review_panel(ui, ctx);
+                        } else if !practising {
+                            self.play_panel(ui, ctx);
                         }
                         ui.add_space(6.0);
                         ui.separator();
@@ -2578,26 +2632,26 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
                 let starred = self.loaded.as_ref().unwrap().starred;
-                if self.play.is_none() && !saved && !self.loading && ui.button("Board editor").clicked()
+                if self.play.is_none() && !saved && !self.loading && keyed(ui.button("Board editor"), CMD, egui::Key::B, "")
                     && let Some(position) = self.replay.as_ref().and_then(|r| r.nodes[self.current].position.as_ref())
                 {
                     self.board_editor = Some(BoardEditor { setup: position.to_setup(EnPassantMode::Always), piece: Some(Color::White.pawn()) });
                 }
-                if self.play.is_none() && !saved && ui.button("Save to library").clicked() {
+                if self.play.is_none() && !saved && keyed(ui.button("Save to library"), CMD_SHIFT, egui::Key::S, "") {
                     self.save_analysis(ctx);
                 }
-                if self.play.is_none() && saved && ui.add(egui::Button::new(RichText::new(if starred { "★" } else { "☆" }).color(if starred { RIBBON } else { MUTED }))).on_hover_text("Favourite this game").clicked() {
+                if self.play.is_none() && saved && keyed(ui.add(egui::Button::new(RichText::new(if starred { "★" } else { "☆" }).color(if starred { RIBBON } else { MUTED }))), CMD, egui::Key::D, "Favourite this game") {
                     self.save_meta(move |l| l.starred = !starred);
                 }
                 if self.pending() {
-                    if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(GREEN)).on_hover_text("Save your changes to this game (⌘S)").clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(GREEN)).on_hover_text("Save your changes to this game · ⌘S").clicked() {
                         self.save();
                     }
                     if ui.button("Discard").on_hover_text("Go back to the last saved version").clicked() {
                         self.discard();
                     }
                 }
-                if self.play.is_none() && ui.button("New board").on_hover_text("A fresh, unsaved board (⌘N)").clicked() {
+                if self.play.is_none() && ui.button("New board").on_hover_text("A fresh, unsaved board · ⌘N").clicked() {
                     self.new_board();
                 }
             });
@@ -2947,8 +3001,8 @@ impl App {
                 if ui.add_enabled(self.current!=last,egui::Button::new("→|")).on_hover_text("Last position · End").clicked() { self.current=last; }
                 });
                 // After the controls: `self.flip()` would clash with the borrowed replay.
-                flip = ui.button("Flip").on_hover_text("Flip the board (F)").clicked();
-                if ui.button("Copy FEN").on_hover_text(&fen).clicked() {
+                flip = ui.button("Flip").on_hover_text("Flip the board · F").clicked();
+                if keyed(ui.button("Copy FEN"), CMD_SHIFT, egui::Key::F, &fen) {
                     ctx.copy_text(fen.clone());
                     self.status = "Position copied".into();
                 }
@@ -3047,10 +3101,10 @@ impl eframe::App for App {
         if self.board_editor.is_none() && !self.engine_settings_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.choose_import(ctx);
         }
-        if self.board_editor.is_none() && !self.engine_settings_open && self.play.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+        if self.board_editor.is_none() && !self.engine_settings_open && self.play.is_none() && ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
             self.new_board();
         }
-        if self.board_editor.is_none() && !self.engine_settings_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+        if self.board_editor.is_none() && !self.engine_settings_open && ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             self.save();
         }
         if jump_opened {
@@ -3156,22 +3210,15 @@ impl eframe::App for App {
                     ui.image((self.header_icon.id(), Vec2::splat(27.0)));
                     ui.label(RichText::new("ChessLib").size(17.0).color(IVORY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.exporting,
-                                egui::Button::new("Export results").fill(GREEN),
-                            )
-                            .clicked()
-                        {
+                        if keyed(ui.add_enabled(!self.exporting, egui::Button::new("Export results").fill(GREEN)), CMD_SHIFT, egui::Key::E, "") {
                             self.export(false);
                         }
-                        if ui
-                            .add_enabled(
-                                self.loaded.is_some() && self.play.is_none() && !self.exporting,
-                                egui::Button::new("Export game").fill(GREEN),
-                            )
-                            .clicked()
-                        {
+                        if keyed(
+                            ui.add_enabled(self.loaded.is_some() && self.play.is_none() && !self.exporting, egui::Button::new("Export game").fill(GREEN)),
+                            CMD,
+                            egui::Key::E,
+                            "",
+                        ) {
                             self.export(true);
                         }
                         if ui
@@ -3181,36 +3228,35 @@ impl eframe::App for App {
                                     .fill(RIBBON)
                                     .stroke(egui::Stroke::new(1.0_f32, RIBBON_LIGHT)),
                             )
+                            .on_hover_text("⌘O")
                             .clicked()
                         {
                             self.choose_import(ctx);
                         }
                         if let Some(play) = &self.play {
                             let label = if play.train.is_some() { "Leave training" } else if play.practice.is_some() { "Leave practice" } else { "Leave game" };
-                            if ui.add(egui::Button::new(label).fill(GREEN)).clicked() {
+                            if keyed(ui.add(egui::Button::new(label).fill(GREEN)), CMD, egui::Key::L, "") {
                                 self.leave_play();
                             }
                         } else {
                             if ui
                                 .add_enabled(self.engine_path.is_some(), egui::Button::new("Play vs computer").fill(GREEN))
+                                .on_hover_text("P")
                                 .on_disabled_hover_text("Choose a Stockfish executable to play")
                                 .clicked()
                             {
                                 self.play_setup = Some(NEW_PLAY);
                             }
-                            if ui
-                                .add_enabled(self.replay.as_ref().is_some_and(|r| r.nodes.len() > 1), egui::Button::new("Move practice").fill(GREEN))
-                                .on_hover_text("A student plays this game's lines from memory for the side at the bottom of the board; missed moves come back first")
-                                .on_disabled_hover_text("Open a game or study with moves to practise")
-                                .clicked()
-                            {
+                            if keyed(
+                                ui.add_enabled(self.replay.as_ref().is_some_and(|r| r.nodes.len() > 1), egui::Button::new("Move practice").fill(GREEN))
+                                    .on_disabled_hover_text("Open a game or study with moves to practise"),
+                                CMD,
+                                egui::Key::M,
+                                "A student plays this game's lines from memory for the side at the bottom of the board; missed moves come back first",
+                            ) {
                                 self.open_practice_setup();
                             }
-                            if ui
-                                .add(egui::Button::new("Train on mistakes").fill(GREEN))
-                                .on_hover_text("Replay positions where reviewed games went wrong")
-                                .clicked()
-                            {
+                            if keyed(ui.add(egui::Button::new("Train on mistakes").fill(GREEN)), CMD, egui::Key::T, "Replay positions where reviewed games went wrong") {
                                 self.train_setup = true;
                             }
                         }
@@ -3235,7 +3281,7 @@ impl eframe::App for App {
                             "Importing · {} added · {} duplicates",
                             self.progress.imported, self.progress.duplicates
                         ));
-                        if ui.button("Stop").clicked() {
+                        if keyed(ui.button("Stop"), CMD, egui::Key::Period, "") {
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                     } else if self.exporting {
@@ -3868,6 +3914,330 @@ fn header(ui: &mut egui::Ui, title: impl Into<String>, meta: &str) {
     });
 }
 
+const PRACTICE_BRONZE: Color32 = Color32::from_rgb(151, 92, 40);
+const PRACTICE_RULE: Color32 = Color32::from_rgb(231, 219, 206);
+const PRACTICE_STAT_FILL: Color32 = Color32::from_rgb(249, 243, 236);
+
+fn practice_bold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+
+fn practice_header(ui: &mut egui::Ui, art: &egui::TextureHandle, student: &str) {
+    let width = ui.available_width();
+    let title_size = if width < 285.0 { 19.0 } else { 23.0 };
+    let title_text = RichText::new("Move practice").font(practice_bold(title_size));
+    let title_width = ui
+        .painter()
+        .layout_no_wrap("Move practice".into(), practice_bold(title_size), INK)
+        .size()
+        .x;
+    // Leave room for both icons, the badge padding, and the gaps between items.
+    let name_width = (width - 86.0 - title_width).max(26.0).min(width * 0.26);
+    let name = egui::WidgetText::from(RichText::new(student).size(12.0)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        name_width,
+        egui::TextStyle::Body,
+    );
+    let title = egui::WidgetText::from(title_text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        width - 86.0 - name.size().x,
+        egui::TextStyle::Body,
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+        ui.painter().rect(
+            badge,
+            10,
+            Color32::from_rgb(247, 231, 212),
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(237, 211, 182)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().image(
+            art.id(),
+            badge.shrink(5.0),
+            piece_uv(Piece {
+                color: Color::White,
+                role: Role::Knight,
+            }),
+            PRACTICE_BRONZE,
+        );
+        ui.label(title);
+
+        let badge_width = 35.0 + name.size().x;
+        ui.add_space((ui.available_width() - badge_width).max(0.0));
+        let (badge, response) =
+            ui.allocate_exact_size(Vec2::new(badge_width, 26.0), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, student));
+        if name.elided {
+            response.on_hover_text(student);
+        }
+        let painter = ui.painter();
+        painter.rect_filled(badge, 13, Color32::from_rgb(244, 232, 220));
+        PracticeIcon::Student.paint(
+            painter,
+            badge.left_center() + Vec2::new(15.0, 0.0),
+            14.0,
+            PRACTICE_BRONZE,
+        );
+        let at = badge.left_center() + Vec2::new(27.0, -name.size().y * 0.5);
+        painter.galley(at, name, INK);
+    });
+}
+
+fn practice_progress(ui: &mut egui::Ui, remaining: usize, total: usize) {
+    let fraction = remaining as f32 / total.max(1) as f32;
+    let count = ui.painter().layout_no_wrap(
+        format!("{remaining} / {total}"),
+        egui::FontId::proportional(12.0),
+        MUTED,
+    );
+    ui.horizontal(|ui| {
+        let width = ui.available_width() - count.size().x - ui.spacing().item_spacing.x;
+        let (track, response) =
+            ui.allocate_exact_size(Vec2::new(width.max(0.0), 8.0), egui::Sense::hover());
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(
+                egui::WidgetType::ProgressIndicator,
+                true,
+                format!("{remaining} of {total} lines to go"),
+            );
+            info.value = Some(fraction as f64 * 100.0);
+            info
+        });
+        ui.painter()
+            .rect_filled(track, 4, Color32::from_rgb(238, 228, 216));
+        if remaining > 0 {
+            let fill = egui::Rect::from_min_size(
+                track.min,
+                Vec2::new(track.width() * fraction, track.height()),
+            );
+            ui.painter()
+                .rect_filled(fill, 4, Color32::from_rgb(190, 132, 72));
+        }
+        ui.label(count);
+    });
+}
+
+fn practice_action(ui: &mut egui::Ui, status: &str, can_show: bool) -> bool {
+    let width = ui.available_width();
+    let (label, size, sense) = if can_show {
+        (
+            "Show move",
+            if width < 215.0 { 18.0 } else { 22.0 },
+            egui::Sense::click(),
+        )
+    } else {
+        (status, 16.0, egui::Sense::hover())
+    };
+    let painter = ui.painter();
+    let title = painter.layout(label.into(), practice_bold(size), INK, width - 88.0);
+    let eyebrow = can_show.then(|| {
+        painter.layout_no_wrap(status.to_uppercase(), practice_bold(10.0), PRACTICE_BRONZE)
+    });
+    let text_height = title.size().y + eyebrow.as_ref().map_or(0.0, |row| row.size().y + 3.0);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, (text_height + 22.0).max(64.0)), sense);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            if can_show {
+                egui::WidgetType::Button
+            } else {
+                egui::WidgetType::Label
+            },
+            true,
+            label,
+        )
+    });
+    let (fill, border, icon_fill) = if !can_show {
+        (
+            Color32::from_rgb(246, 238, 228),
+            PRACTICE_RULE,
+            Color32::from_rgb(181, 143, 106),
+        )
+    } else if response.is_pointer_button_down_on() {
+        (
+            Color32::from_rgb(239, 215, 187),
+            PRACTICE_BRONZE,
+            PRACTICE_BRONZE,
+        )
+    } else if response.hovered() || response.has_focus() {
+        (
+            Color32::from_rgb(250, 231, 207),
+            PRACTICE_BRONZE,
+            PRACTICE_BRONZE,
+        )
+    } else {
+        (
+            Color32::from_rgb(250, 238, 223),
+            Color32::from_rgb(222, 172, 119),
+            Color32::from_rgb(167, 107, 54),
+        )
+    };
+    let painter = ui.painter();
+    if can_show {
+        painter.add(
+            egui::Shadow {
+                offset: [0, 3],
+                blur: 8,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(151, 92, 40, 26),
+            }
+            .as_shape(rect, 11),
+        );
+    }
+    painter.rect(
+        rect,
+        11,
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let icon =
+        egui::Rect::from_center_size(rect.left_center() + Vec2::new(29.0, 0.0), Vec2::splat(36.0));
+    painter.rect_filled(icon, 8, icon_fill);
+    PracticeIcon::Exchange.paint(painter, icon.center(), 25.0, Color32::WHITE);
+    let mut at = egui::pos2(icon.right() + 9.0, rect.center().y - text_height * 0.5);
+    if let Some(eyebrow) = eyebrow {
+        let height = eyebrow.size().y;
+        painter.galley(at, eyebrow, PRACTICE_BRONZE);
+        at.y += height + 3.0;
+    }
+    painter.galley(at, title, INK);
+    if can_show {
+        PracticeIcon::Arrow.paint(
+            painter,
+            rect.right_center() - Vec2::new(20.0, 0.0),
+            19.0,
+            PRACTICE_BRONZE,
+        );
+        keyed(
+            response.on_hover_cursor(egui::CursorIcon::PointingHand),
+            CMD,
+            egui::Key::I,
+            "Plays the book move and counts it as a mistake",
+        )
+    } else {
+        false
+    }
+}
+
+fn practice_stat(
+    ui: &mut egui::Ui,
+    icon: PracticeIcon,
+    label: &str,
+    value: String,
+    detail: String,
+) -> egui::containers::frame::Prepared {
+    let mut card = egui::Frame::new()
+        .fill(PRACTICE_STAT_FILL)
+        .stroke(egui::Stroke::new(1.0_f32, PRACTICE_RULE))
+        .corner_radius(10)
+        .inner_margin(10)
+        .begin(ui);
+    let ui = &mut card.content_ui;
+    ui.set_min_width(ui.available_width());
+    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+    ui.horizontal(|ui| {
+        icon.show(ui, 16.0, MUTED);
+        ui.label(RichText::new(label).size(12.0).color(MUTED));
+    });
+    ui.label(RichText::new(value).font(practice_bold(17.0)));
+    ui.label(RichText::new(detail).size(12.0).color(MUTED));
+    card
+}
+
+enum PracticeIcon {
+    Student,
+    Target,
+    Exchange,
+    Arrow,
+    Layers,
+    Gamepad,
+    Info,
+}
+
+impl PracticeIcon {
+    fn show(self, ui: &mut egui::Ui, size: f32, color: Color32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+        self.paint(ui.painter(), rect.center(), size, color);
+    }
+
+    fn paint(self, painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
+        let scale = size / 24.0;
+        let point = |x, y| center + Vec2::new(x, y) * scale;
+        let stroke = egui::Stroke::new(1.9 * scale, color);
+        let path = |points: &[(f32, f32)]| {
+            painter.add(egui::Shape::line(
+                points.iter().map(|&(x, y)| point(x, y)).collect(),
+                stroke,
+            ));
+        };
+        match self {
+            Self::Student => {
+                painter.circle_stroke(point(0.0, -5.0), 4.0 * scale, stroke);
+                path(&[
+                    (-9., 9.),
+                    (-8., 5.),
+                    (-5., 2.),
+                    (5., 2.),
+                    (8., 5.),
+                    (9., 9.),
+                    (-9., 9.),
+                ]);
+            }
+            Self::Target => {
+                painter.circle_stroke(center, 9.0 * scale, stroke);
+                painter.circle_stroke(center, 4.5 * scale, stroke);
+                path(&[(0., 0.), (7., -7.), (11., -7.)]);
+            }
+            Self::Exchange => {
+                path(&[(-3., -4.), (8., -4.), (4., -8.)]);
+                path(&[(8., -4.), (4., 0.)]);
+                path(&[(3., 4.), (-8., 4.), (-4., 0.)]);
+                path(&[(-8., 4.), (-4., 8.)]);
+            }
+            Self::Arrow => {
+                path(&[(-9., 0.), (8., 0.), (2., -6.)]);
+                path(&[(8., 0.), (2., 6.)]);
+            }
+            Self::Layers => {
+                path(&[(-10., -4.), (0., -9.), (10., -4.), (0., 1.), (-10., -4.)]);
+                path(&[(-10., 0.), (0., 5.), (10., 0.)]);
+                path(&[(-10., 4.), (0., 9.), (10., 4.)]);
+            }
+            Self::Gamepad => {
+                path(&[
+                    (-6., -6.),
+                    (6., -6.),
+                    (9., -4.),
+                    (11., 4.),
+                    (10., 7.),
+                    (7., 7.),
+                    (4., 3.),
+                    (-4., 3.),
+                    (-7., 7.),
+                    (-10., 7.),
+                    (-11., 4.),
+                    (-9., -4.),
+                    (-6., -6.),
+                ]);
+                path(&[(-8., -1.), (-3., -1.)]);
+                path(&[(-5.5, -3.5), (-5.5, 1.5)]);
+                painter.circle_filled(point(4., -1.), 1.1 * scale, color);
+                painter.circle_filled(point(7., -3.), 1.1 * scale, color);
+            }
+            Self::Info => {
+                painter.circle_stroke(center, 9.0 * scale, stroke);
+                painter.circle_filled(point(0., -4.), 1.1 * scale, color);
+                path(&[(0., -0.5), (0., 5.)]);
+            }
+        }
+    }
+}
+
 fn top_shadow(painter: &egui::Painter, rect: egui::Rect, depth: u8) {
     for i in 0..depth {
         let y = rect.top() + i as f32 + 0.5;
@@ -4355,6 +4725,21 @@ fn mini_board(painter: &egui::Painter, cloth: &egui::TextureHandle, art: &egui::
 }
 
 /// A small filled triangle pointing down (open) or right (folded); the fonts lack ▾ and ▸.
+const CMD: egui::Modifiers = egui::Modifiers::COMMAND;
+const CMD_SHIFT: egui::Modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+
+/// A button's click or its keyboard shortcut, which the hover hint shows after `hint`. The shortcut works
+/// while the button is shown, enabled and not behind a dialog.
+fn keyed(response: egui::Response, modifiers: egui::Modifiers, key: egui::Key, hint: &str) -> bool {
+    let shortcut = egui::KeyboardShortcut::new(modifiers, key);
+    let keys = response.ctx.format_shortcut(&shortcut);
+    let pressed = response.enabled()
+        && response.ctx.memory(|m| m.allows_interaction(response.layer_id))
+        && response.ctx.input_mut(|i| i.modifiers.matches_exact(modifiers) && i.consume_shortcut(&shortcut));
+    let hint = if hint.is_empty() { keys } else { format!("{hint} · {keys}") };
+    response.on_hover_text(hint).clicked() || pressed
+}
+
 fn triangle(painter: &egui::Painter, center: egui::Pos2, down: bool, color: Color32) {
     let (a, b) = (3.5, 2.2);
     let points = if down {
@@ -4408,6 +4793,200 @@ fn move_destination(movement: Move) -> Square {
 mod tests {
     use super::*;
     use crate::pgn::Token;
+
+    #[test]
+    fn button_shortcuts_need_their_exact_modifiers() {
+        let press = |modifiers: egui::Modifiers| {
+            let mut hits = (false, false);
+            let events = vec![egui::Event::Key { key: egui::Key::E, physical_key: None, pressed: true, repeat: false, modifiers }];
+            let _ = egui::Context::default().run(egui::RawInput { modifiers, events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    hits.0 = keyed(ui.button("Export results"), CMD_SHIFT, egui::Key::E, "");
+                    hits.1 = keyed(ui.button("Export game"), CMD, egui::Key::E, "");
+                });
+            });
+            hits
+        };
+        let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        assert_eq!(press(cmd), (false, true));
+        assert_eq!(press(cmd.plus(egui::Modifiers::SHIFT)), (true, false));
+        assert_eq!(press(egui::Modifiers::NONE), (false, false));
+    }
+
+    #[test]
+    fn practice_panel_fits_a_narrow_notebook_and_aligns_cards_when_wider() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let student = library::add_student(&db, "Alexandra with a very long student name").unwrap();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            path,
+            db,
+        );
+        let game = pgn_reader::Reader::new("1. e4 e5 2. Nf3 *".as_bytes())
+            .read_game(&mut crate::pgn::Parser)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        app.show_scratch(game, None);
+        app.start_practice(student, false);
+        let practice = app.play.as_mut().unwrap().practice.as_mut().unwrap();
+        let first = practice.cards[1].clone().unwrap();
+        practice.shown.insert(first);
+        practice.score = (4, 45, 1);
+
+        for (width, side_by_side) in [(212.0, false), (278.0, true), (580.0, true)] {
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 600.0));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| app.practice_panel(ui));
+                },
+            );
+            let text: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for shape in &text {
+                assert!(
+                    bounds.contains_rect(shape.visual_bounding_rect()),
+                    "{:?} overflows at {width}",
+                    shape.galley.text()
+                );
+            }
+            let position = |label| {
+                text.iter()
+                    .find(|text| text.galley.text() == label)
+                    .unwrap()
+                    .pos
+            };
+            let (session, game) = (position("This session"), position("This game"));
+            assert_eq!(session.y == game.y && session.x < game.x, side_by_side);
+            let cards: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == PRACTICE_STAT_FILL => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards.len(), 2);
+            if side_by_side {
+                assert_eq!(cards[0].y_range(), cards[1].y_range());
+                assert!(
+                    cards[0].height() < 125.0,
+                    "excess space under the statistics"
+                );
+            }
+            assert!(position("Show move").y < session.y);
+        }
+
+        app.moves_height = 620.0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1080.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.notebook(ctx),
+        );
+        let visible_text = |label| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && clipped.clip_rect.contains_rect(text.visual_bounding_rect()) =>
+                {
+                    Some(text.pos.y)
+                }
+                _ => None,
+            })
+        };
+        assert!(visible_text("Show move").unwrap() < visible_text("Moves & notes").unwrap());
+    }
+
+    #[test]
+    fn practice_action_accepts_click_and_shortcut_only_when_available() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            egui::FontFamily::Name("bold".into()),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+
+        let frame = |can_show, modifiers, events| {
+            let mut shown = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            shown = practice_action(ui, "Your move", can_show);
+                        });
+                },
+            );
+            shown
+        };
+        let pos = egui::pos2(35.0, 25.0);
+        let click = || {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let cmd = egui::Modifiers {
+            command: true,
+            mac_cmd: true,
+            ..Default::default()
+        };
+        let shortcut = || {
+            vec![egui::Event::Key {
+                key: egui::Key::I,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: cmd,
+            }]
+        };
+        frame(true, egui::Modifiers::NONE, vec![]);
+        assert!(frame(true, egui::Modifiers::NONE, click()));
+        assert!(frame(true, cmd, shortcut()));
+        frame(false, egui::Modifiers::NONE, vec![]);
+        assert!(!frame(false, egui::Modifiers::NONE, click()));
+        assert!(!frame(false, cmd, shortcut()));
+    }
 
     #[test]
     fn practice_shows_new_moves_with_an_arrow_then_plays_the_line_again_from_memory() {
