@@ -203,7 +203,9 @@ mod tests {
 
         // 2.Bc4 missed twice, then learned: not due, yet first when practising the most missed.
         let bc4 = record.entry(cards[lines[1][3]].clone().unwrap()).or_default();
-        (bc4.answer(false, 20), bc4.answer(false, 20), bc4.answer(true, 20));
+        bc4.answer(false, 20);
+        bc4.answer(false, 20);
+        bc4.answer(true, 20);
         assert_eq!(lines.iter().map(|l| misses(l, &cards, &record)).collect::<Vec<_>>(), [0, 2, 1]);
         assert_eq!(pick(&lines, &cards, &record, 30, &all, None, false), 2, "the due miss comes first");
         assert_eq!(pick(&lines, &cards, &record, 30, &all, None, true), 1, "the move missed most comes first");

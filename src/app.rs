@@ -29,6 +29,9 @@ const FOLD: Color32 = Color32::from_rgb(203, 185, 155);
 const BEVEL: Color32 = Color32::from_rgb(189, 165, 129);
 const RIBBON: Color32 = Color32::from_rgb(205, 76, 5);
 const RIBBON_LIGHT: Color32 = Color32::from_rgb(239, 116, 33);
+const LIBRARY_PAPER: Color32 = Color32::from_rgb(250, 247, 239);
+const LIBRARY_RULE: Color32 = Color32::from_rgb(225, 219, 206);
+const LIBRARY_SELECTION: Color32 = Color32::from_rgb(228, 238, 226);
 const INK: Color32 = Color32::from_rgb(38, 40, 32);
 const MUTED: Color32 = Color32::from_rgb(112, 100, 80);
 
@@ -108,6 +111,10 @@ struct Practice {
     todo: Vec<usize>,
     /// The macOS system sound to play next: Glass for a line without mistakes, Basso for a wrong move.
     sound: Option<&'static str>,
+    /// Moves never answered before, shown with an arrow this session; played along it they don't count.
+    shown: HashSet<practice::Key>,
+    /// This line showed a move with an arrow, so it goes again at once, from memory.
+    again: bool,
 }
 
 impl Practice {
@@ -120,6 +127,7 @@ impl Practice {
             student, color, book, notes, cards, lines, record, most_missed,
             line: 0, start: 0, rewinding: false, book_at: 0, wait: Instant::now(),
             missed: false, feedback: String::new(), line_mistakes: 0, score: (0, 0, 0), todo: vec![], sound: None,
+            shown: HashSet::new(), again: false,
         };
         let now = practice::now();
         let (lines, cards, record) = (&practice.lines, &practice.cards, &practice.record);
@@ -137,7 +145,9 @@ impl Practice {
     /// Picks the next line and where to go back to for it; `last` is the line just finished.
     fn next_line(&mut self, last: Option<usize>) {
         let now = practice::now();
-        self.line = practice::pick(&self.lines, &self.cards, &self.record, now, &self.todo, last, self.most_missed);
+        if !std::mem::take(&mut self.again) {
+            self.line = practice::pick(&self.lines, &self.cards, &self.record, now, &self.todo, last, self.most_missed);
+        }
         self.start = practice::start(&self.book, &self.lines[self.line], self.book_at, &self.cards, &self.record, now);
         self.rewinding = true;
         self.missed = false;
@@ -149,6 +159,13 @@ impl Practice {
     }
     fn your_turn(&self) -> bool {
         self.expected().is_some() && self.book.nodes[self.book_at].position.as_ref().is_some_and(|p| p.turn() == self.color)
+    }
+    /// The student's next move, to show with an arrow, when they have never answered it.
+    fn hint(&self) -> Option<Move> {
+        let next = self.expected().filter(|_| self.your_turn())?;
+        let key = self.cards[next].as_ref()?;
+        let new = self.record.get(key).is_none_or(|c| c.reviews == 0) && !self.shown.contains(key);
+        new.then(|| practice::book_move(&self.book, next)).flatten()
     }
     /// Records the student's answer for the move to book node `node` and saves it.
     fn answer(&mut self, db: &rusqlite::Connection, node: usize, right: bool) -> anyhow::Result<()> {
@@ -171,11 +188,12 @@ impl Practice {
         self.missed = false;
         let end = self.lines[self.line].last() == Some(&node);
         if end {
-            self.score.0 += 1;
+            self.score.0 += usize::from(!self.again);
             if !practice::due(&self.lines[self.line], &self.cards, &self.record, practice::now()) {
                 self.todo.retain(|&l| l != self.line);
             }
             self.feedback = match self.line_mistakes {
+                _ if self.again => "Line shown. Now play it again without arrows.".into(),
                 _ if self.todo.is_empty() => "All lines done! Leave practice, or start it again to go over them once more.".into(),
                 0 => "Line complete — no mistakes.".into(),
                 1 => "Line complete — 1 mistake. It will come back soon.".into(),
@@ -220,8 +238,17 @@ impl Practice {
     /// unless it is the student's move in another line of the book.
     fn try_move(&mut self, db: &rusqlite::Connection, game: &mut Game, board: &mut Replay, at: &mut usize, movement: Move, now: Instant) -> anyhow::Result<()> {
         let Some(expected) = self.expected().filter(|_| self.your_turn()) else { return Ok(()) };
+        let hinted = self.hint().is_some();
         if practice::book_move(&self.book, expected) == Some(movement) {
-            let saved = if self.missed { Ok(()) } else { self.answer(db, expected, true) };
+            let saved = if hinted {
+                self.shown.extend(self.cards[expected].clone());
+                self.again = true;
+                Ok(())
+            } else if self.missed {
+                Ok(())
+            } else {
+                self.answer(db, expected, true)
+            };
             self.feedback.clear();
             self.advance(game, board, at, expected, now)?;
             return saved;
@@ -231,6 +258,10 @@ impl Practice {
         self.sound = Some("Basso");
         if self.book.nodes[self.book_at].children.iter().any(|&c| practice::book_move(&self.book, c) == Some(movement)) {
             self.feedback = format!("{san} is in the book too, but this line goes another way. Try again.");
+            return Ok(());
+        }
+        if hinted {
+            self.feedback = format!("{san} isn't the book move. Follow the arrow.");
             return Ok(());
         }
         self.feedback = format!("{san} isn't the book move. Try again.");
@@ -258,6 +289,8 @@ struct PracticeSetup {
     name: String,
     most_missed: bool,
     summary: Option<((i64, bool), String)>,
+    /// "Erase progress" was clicked and waits for a yes.
+    erase: bool,
 }
 
 /// The library's file name inside its folder.
@@ -392,8 +425,6 @@ pub struct App {
     engine_settings_open: bool,
     /// Height of the move list, set by dragging the rule below it.
     moves_height: f32,
-    /// Height of the sidebar folder tree, set by dragging the rule below it.
-    folders_height: f32,
     /// Widths of the library and notebook panels, set by dragging their inner edges.
     library_width: f32,
     notebook_width: f32,
@@ -585,10 +616,6 @@ impl App {
             },
             library_width: saved_width(ns_string!("LibraryWidth"), 302.0),
             notebook_width: saved_width(ns_string!("NotebookWidth"), 310.0),
-            folders_height: match NSUserDefaults::standardUserDefaults().doubleForKey(ns_string!("FoldersHeight")) {
-                h if h < 40.0 => 170.0,
-                h => h as f32,
-            },
             analysis_error: None,
             continuous: false,
             engine_settings_open: false,
@@ -598,7 +625,7 @@ impl App {
             review_error: None,
             dirty: false,
             leaving: None,
-            status: "Your chess, thoughtfully organised.".into(),
+            status: String::new(),
             error: None,
             importing: false,
             open_imported: false,
@@ -774,12 +801,12 @@ impl App {
             Err(e) => self.error = Some(format!("Could not open game: {e}")),
         }
     }
-    /// The sidebar's folder tree: click to show a folder's games, right-click to add, rename or delete.
+    /// The filter menu's folder tree, with a submenu for each folder's actions.
     fn folder_tree(&mut self, ui: &mut egui::Ui, folders: &[library::Folder]) {
         enum Action { Select(i64), New(Option<i64>), Rename(i64, String), Delete(i64, Option<i64>) }
         let mut action = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("FOLDERS").size(11.0).strong().color(GREEN));
+            ui.label(RichText::new("Folders").small().color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("+ New").on_hover_text("New top-level folder").clicked() {
                     action = Some(Action::New(None));
@@ -787,66 +814,91 @@ impl App {
             });
         });
         if folders.is_empty() {
-            ui.small("Make folders for openings, courses or your own games.");
+            ui.small("No folders yet.");
         }
-        let tree = egui::ScrollArea::vertical().id_salt("folders").max_height(self.folders_height).auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for (depth, folder) in folder_rows(folders, &self.collapsed) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.add_space(depth as f32 * 14.0);
-                    let height = 26.0;
-                    let toggle = ui.allocate_response(Vec2::new(14.0, height), egui::Sense::click());
-                    if folders.iter().any(|f| f.parent == Some(folder.id)) {
-                        let open = !self.collapsed.contains(&folder.id);
-                        let (c, r) = (toggle.rect.center(), 4.0);
-                        let points = if open {
-                            vec![c + Vec2::new(-r, -r * 0.6), c + Vec2::new(r, -r * 0.6), c + Vec2::new(0.0, r * 0.8)]
-                        } else {
-                            vec![c + Vec2::new(-r * 0.6, -r), c + Vec2::new(r * 0.8, 0.0), c + Vec2::new(-r * 0.6, r)]
-                        };
-                        let color = if toggle.hovered() { INK } else { MUTED };
-                        ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
-                        if toggle.clicked() && !self.collapsed.remove(&folder.id) {
-                            self.collapsed.insert(folder.id);
+        let row_height = 26.0;
+        let row_gap = 2.0;
+        egui::ScrollArea::vertical()
+            .id_salt("folders")
+            .max_height(12.0 * row_height + 11.0 * row_gap)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = row_gap;
+                let width = ui.available_width();
+                for (depth, folder) in folder_rows(folders, &self.collapsed) {
+                    ui.push_id(folder.id, |ui| {
+                        let (row, _) = ui.allocate_exact_size(Vec2::new(width, row_height), egui::Sense::hover());
+                        if !ui.is_rect_visible(row) {
+                            return;
                         }
-                    }
-                    // A full-width row: name on the left, game count right-aligned in quieter figures.
-                    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::click());
-                    let selected = self.filter.folder == Some(folder.id);
-                    let painter = ui.painter();
-                    if selected {
-                        painter.rect(rect, 6, ui.visuals().selection.bg_fill, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
-                    } else if response.hovered() {
-                        painter.rect_filled(rect, 6, ui.visuals().faint_bg_color);
-                    }
-                    let count = card_text(painter, &folder.games.to_string(), 12.0, if folder.games == 0 { BEVEL } else if selected { GREEN } else { MUTED }, f32::INFINITY, 1);
-                    let name = card_text(painter, &folder.name, 14.0, INK, rect.width() - count.size().x - 26.0, 1);
-                    painter.galley(rect.left_center() + Vec2::new(8.0, -name.size().y / 2.0), name, INK);
-                    painter.galley(rect.right_center() - Vec2::new(8.0 + count.size().x, count.size().y / 2.0), count, MUTED);
-                    if response.clicked() {
-                        action = Some(Action::Select(folder.id));
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button("New subfolder…").clicked() {
-                            action = Some(Action::New(Some(folder.id)));
+                        let indent = (depth as f32 * 14.0).min(width / 3.0);
+                        let toggle_rect = egui::Rect::from_x_y_ranges(
+                            row.left() + indent..=row.left() + indent + 14.0, row.y_range(),
+                        );
+                        let actions_rect = egui::Rect::from_x_y_ranges(row.right() - 26.0..=row.right(), row.y_range());
+                        let rect = egui::Rect::from_x_y_ranges(toggle_rect.right()..=actions_rect.left(), row.y_range());
+                        let painter = ui.painter();
+                        if folders.iter().any(|f| f.parent == Some(folder.id)) {
+                            let open = !self.collapsed.contains(&folder.id);
+                            let toggle = ui.interact(toggle_rect, ui.id().with("toggle"), egui::Sense::click());
+                            toggle.widget_info(|| egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button, ui.is_enabled(),
+                                format!("{} {}", if open { "Collapse" } else { "Expand" }, folder.name),
+                            ));
+                            let color = if toggle.hovered() || toggle.has_focus() { INK } else { MUTED };
+                            triangle(painter, toggle.rect.center(), open, color);
+                            if toggle.clicked() && !self.collapsed.remove(&folder.id) {
+                                self.collapsed.insert(folder.id);
+                            }
                         }
-                        if ui.button("Rename…").clicked() {
-                            action = Some(Action::Rename(folder.id, folder.name.clone()));
+
+                        let response = ui.interact(rect, ui.id().with("select"), egui::Sense::click());
+                        let selected = self.filter.folder == Some(folder.id);
+                        response.widget_info(|| egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, &folder.name,
+                        ));
+                        if selected || response.has_focus() {
+                            painter.rect(rect, 6, ui.visuals().selection.bg_fill, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                        } else if response.hovered() {
+                            painter.rect_filled(rect, 6, ui.visuals().faint_bg_color);
                         }
-                        if ui.button("Delete folder").on_hover_text("Its games and subfolders move up one level; no games are deleted.").clicked() {
-                            action = Some(Action::Delete(folder.id, folder.parent));
+                        let count = card_text(painter, &folder.games.to_string(), 12.0, MUTED, f32::INFINITY, 1);
+                        let name = card_text(painter, &folder.name, 14.0, INK, rect.width() - count.size().x - 24.0, 1);
+                        if name.elided {
+                            response.clone().on_hover_text(&folder.name);
                         }
-                        if action.is_some() {
-                            ui.close();
+                        painter.galley(rect.left_center() + Vec2::new(8.0, -name.size().y / 2.0), name, INK);
+                        painter.galley(rect.right_center() - Vec2::new(8.0 + count.size().x, count.size().y / 2.0), count, MUTED);
+                        if response.clicked() {
+                            action = Some(Action::Select(folder.id));
                         }
+
+                        let actions = ui.interact(
+                            actions_rect.intersect(ui.clip_rect()), ui.id().with("actions"), egui::Sense::click(),
+                        );
+                        let label = format!("Actions for {}", folder.name);
+                        actions.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label));
+                        if actions.hovered() || actions.has_focus() {
+                            painter.rect_filled(actions_rect.shrink(2.0), 5, ui.visuals().faint_bg_color);
+                        }
+                        triangle(painter, actions_rect.center(), false, MUTED);
+                        egui::containers::menu::SubMenu::new().show(ui, &actions.on_hover_text(label), |ui| {
+                            if ui.button("New subfolder…").clicked() {
+                                action = Some(Action::New(Some(folder.id)));
+                            }
+                            if ui.button("Rename…").clicked() {
+                                action = Some(Action::Rename(folder.id, folder.name.clone()));
+                            }
+                            if ui.button("Delete folder").on_hover_text("Its games and subfolders move up one level; no games are deleted.").clicked() {
+                                action = Some(Action::Delete(folder.id, folder.parent));
+                            }
+                            if matches!(action, Some(Action::New(_) | Action::Rename(_, _) | Action::Delete(_, _))) {
+                                ui.close();
+                            }
+                        });
                     });
-                });
-            }
-        });
-        // The tree keeps the dragged height even past its last folder; tags and games keep at least 240pt below.
-        let full = (tree.inner_rect.height() + ui.available_height() - 240.0).max(40.0);
-        resize_rule(ui, &mut self.folders_height, 40.0..=full, ns_string!("FoldersHeight"));
+                }
+            });
         match action {
             Some(Action::Select(id)) => {
                 // Clicking the open folder again shows every folder's games.
@@ -854,8 +906,14 @@ impl App {
                 self.event_list = None;
                 self.refresh(true);
             }
-            Some(Action::New(parent)) => self.folder_edit = Some((FolderEdit::New(parent), String::new())),
-            Some(Action::Rename(id, name)) => self.folder_edit = Some((FolderEdit::Rename(id), name)),
+            Some(Action::New(parent)) => {
+                self.folder_edit = Some((FolderEdit::New(parent), String::new()));
+                ui.close();
+            }
+            Some(Action::Rename(id, name)) => {
+                self.folder_edit = Some((FolderEdit::Rename(id), name));
+                ui.close();
+            }
             Some(Action::Delete(id, parent)) => {
                 match library::delete_folder(&self.db, id) {
                     Ok(()) if self.filter.folder == Some(id) => self.filter.folder = parent,
@@ -1063,179 +1121,242 @@ impl App {
             }
         }
     }
+    fn library_filters(&mut self, ui: &mut egui::Ui, folders: &[library::Folder]) {
+        ui.set_width(280.0);
+        ui.label(RichText::new("PGN file").small().color(MUTED));
+        let sources = self.page.as_ref().map(|p| p.sources.clone()).unwrap_or_default();
+        let source = if self.filter.source.is_empty() { "All PGN files" } else { &self.filter.source };
+        let source = egui::Button::new(source)
+            .right_text(egui::containers::menu::SubMenuButton::RIGHT_ARROW)
+            .truncate();
+        let mut changed = false;
+        egui::containers::menu::SubMenuButton::from_button(source).ui(ui, |ui| {
+            ui.set_width(224.0);
+            if ui.selectable_label(self.filter.source.is_empty(), "All PGN files").clicked() {
+                changed = !self.filter.source.is_empty();
+                self.filter.source.clear();
+                ui.close();
+            }
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                for (source, count) in sources {
+                    if ui.add(
+                        egui::Button::selectable(self.filter.source == source, format!("{source} · {count}")).truncate()
+                    ).on_hover_text(&source).clicked() {
+                        changed |= self.filter.source != source;
+                        self.filter.source = source;
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if changed {
+            self.refresh(true);
+        }
+
+        ui.separator();
+        self.folder_tree(ui, folders);
+        if ui.should_close() {
+            return;
+        }
+        ui.separator();
+        ui.label(RichText::new("Tags").small().color(MUTED));
+        let mut chosen = None;
+        egui::ScrollArea::vertical().id_salt("tags").max_height(84.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                let mut visible = false;
+                if let Some(page) = &self.page {
+                    for (name, games) in &page.labels {
+                        let selected = self.filter.tag.as_ref() == Some(name);
+                        if *games > 0 || selected {
+                            visible = true;
+                            if tag_chip(ui, name, Some(&games.to_string()), selected).clicked() {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                    }
+                }
+                if !visible {
+                    ui.small("No tagged games in this view.");
+                }
+            });
+        });
+        if let Some(name) = chosen {
+            self.filter.tag = (self.filter.tag.as_ref() != Some(&name)).then_some(name);
+            self.event_list = None;
+            self.refresh(true);
+        }
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context) {
-        let cloth = self.bookcloth.clone();
         drag_panel_width(ctx, "library", true, &mut self.library_width, 240.0..=640.0, ns_string!("LibraryWidth"));
         egui::SidePanel::left("library")
             .exact_width(self.library_width)
             .resizable(true)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(IVORY).inner_margin(18))
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(LIBRARY_PAPER).inner_margin(14))
             .show(ctx, |ui| {
-                // Content laid out in a child, so anything too wide is clipped instead of widening the panel past its edge.
                 let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-                // Carved ivory leaf, set slightly below the cover with a fold at its spine edge.
-                let rect = ui.max_rect().expand(18.0);
-                material(ui.painter(), &cloth, rect, Color32::from_rgb(240, 227, 206), 300.0);
-                top_shadow(ui.painter(), rect, 8);
-                for (i, alpha) in [70u8, 35, 15].into_iter().enumerate() {
-                    ui.painter().vline(rect.right() - 0.5 - i as f32, rect.y_range(), egui::Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)));
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+                ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
+                {
+                    let visuals = ui.visuals_mut();
+                    visuals.widgets.noninteractive.bg_stroke.color = LIBRARY_RULE;
+                    visuals.widgets.inactive.bg_stroke.color = LIBRARY_RULE;
+                    visuals.widgets.inactive.weak_bg_fill = LIBRARY_PAPER;
+                    visuals.extreme_bg_color = Color32::from_rgb(255, 253, 247);
                 }
-                ui.add_space(8.0);
+                let (total, all, more) = self.page.as_ref().map(|p| (p.total, p.all, p.more)).unwrap_or_default();
+                let folders = self.page.as_ref().map(|p| p.folders.clone()).unwrap_or_default();
+                let pending = self.searching || self.search_due.is_some();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("YOUR LIBRARY").size(11.0).strong().color(GREEN));
+                    let listing_events = self.event_list.is_some();
+                    ui.label(RichText::new(if listing_events { "Events" } else { "Games" }).size(20.0));
+                    if self.page.is_some() && !listing_events {
+                        ui.label(RichText::new(total.to_string()).small().color(MUTED))
+                            .on_hover_text(format!("{all} games in the library"));
+                    }
+                    if pending {
+                        ui.add(egui::Spinner::new().size(12.0));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button = ui
-                            .add_enabled(!self.importing && !self.exporting, egui::Button::new(RichText::new("Library folder…").small()))
-                            .on_hover_text(format!("{}\n\nOpen the library in another folder, or start a new one there. This library stays where it is.", self.path.display()));
-                        if button.clicked() {
-                            self.choose_library_folder(ctx);
-                        }
+                        let (button, _) = egui::containers::menu::MenuButton::from_button(
+                            egui::Button::new(RichText::new("⋯").size(19.0)).frame(false),
+                        ).ui(ui, |ui| {
+                            let button = ui
+                                .add_enabled(!self.importing && !self.exporting, egui::Button::new("Library folder…"))
+                                .on_hover_text(self.path.display().to_string());
+                            if button.clicked() {
+                                ui.close();
+                                self.choose_library_folder(ctx);
+                            }
+                            ui.add_enabled_ui(total > 0 && !pending && self.event_list.is_none(), |ui| {
+                                ui.menu_button("Move all to folder", |ui| {
+                                    ui.small(format!("Moves all {total} matching games"));
+                                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                        if let Some(folder) = folder_picker(ui, &folders) {
+                                            self.move_games(None, folder);
+                                            ui.close();
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                        button.on_hover_text("Library actions");
                     });
                 });
-                ui.horizontal(|ui| {
-                    ui.heading("Games");
-                    if let Some(page) = &self.page {
-                        ui.label(RichText::new(format!("{}", page.all)).color(GREEN));
-                    }
-                });
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter.query)
-                        .hint_text("Search players, events, notes…")
-                        .desired_width(f32::INFINITY),
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let menu = egui::containers::menu::MenuButton::from_button(
+                            egui::Button::new("Filters").frame(false),
+                        ).config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
+                        menu.ui(ui, |ui| self.library_filters(ui, &folders));
+                        let (query, hint) = match &mut self.event_list {
+                            Some((query, _)) => (query, "Search events…"),
+                            None => (&mut self.filter.query, "Search players, events, notes…"),
+                        };
+                        let response = ui.add(egui::TextEdit::singleline(query)
+                            .id_salt(hint)
+                            .hint_text(hint)
+                            .desired_width(ui.available_width())
+                            .margin(egui::Margin::symmetric(7, 4)));
+                        if response.changed() && self.event_list.is_none() {
+                            self.search_due = Some(Instant::now());
+                        }
+                    },
                 );
-                if response.changed() {
-                    self.search_due = Some(Instant::now());
-                }
-                ui.horizontal_wrapped(|ui| {
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let listing = self.event_list.is_some();
-                    if ui
-                        .selectable_label(!self.filter.starred && !listing, "All games")
-                        .clicked()
-                    {
+                    if library_tab(ui, "All games", !self.filter.starred && !listing).clicked() {
                         self.filter.starred = false;
                         self.filter.folder = None;
                         self.filter.tag = None;
                         self.event_list = None;
                         self.refresh(true);
                     }
-                    if ui
-                        .selectable_label(self.filter.starred && !listing, "★ Favourites")
-                        .clicked()
-                    {
+                    if library_tab(ui, "Favourites", self.filter.starred && !listing).clicked() {
                         self.filter.starred = true;
                         self.event_list = None;
                         self.refresh(true);
                     }
-                    if ui.selectable_label(listing, "Events").clicked() {
-                        self.event_list = match library::events(&self.db) {
-                            Ok(events) if !listing => Some((String::new(), events)),
-                            Ok(_) => None,
-                            Err(e) => {
-                                self.error = Some(format!("Could not list events: {e}"));
-                                None
+                    if library_tab(ui, "Events", listing).clicked() {
+                        self.event_list = if listing {
+                            None
+                        } else {
+                            match library::events(&self.db) {
+                                Ok(events) => Some((String::new(), events)),
+                                Err(e) => {
+                                    self.error = Some(format!("Could not list events: {e}"));
+                                    None
+                                }
                             }
                         };
                     }
                 });
-                let sources = self
-                    .page
-                    .as_ref()
-                    .map(|p| p.sources.clone())
-                    .unwrap_or_default();
-                let mut changed = false;
-                egui::ComboBox::from_id_salt("sources")
-                    .width(ui.available_width())
-                    .selected_text(if self.filter.source.is_empty() {
-                        "All PGN files"
-                    } else {
-                        &self.filter.source
-                    })
-                    .show_ui(ui, |ui| {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.filter.source,
-                                String::new(),
-                                "All PGN files",
-                            )
-                            .changed();
-                        for (source, count) in sources {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.filter.source,
-                                    source.clone(),
-                                    format!("{source} · {count}"),
-                                )
-                                .changed();
-                        }
-                    });
-                if let Some(event) = self.filter.event.clone() {
-                    ui.horizontal(|ui| {
-                        // Button first so the label truncates into the remaining width instead of widening the panel.
-                        if ui.small_button("✕").on_hover_text("Show games from every event").clicked() {
-                            self.filter.event = None;
-                            changed = true;
-                        }
-                        ui.add(egui::Label::new(RichText::new(format!("Event: {}", event_name(&event))).color(GREEN)).truncate());
-                    });
-                }
-                if changed {
-                    self.refresh(true);
-                }
-                let folders = self.page.as_ref().map(|p| p.folders.clone()).unwrap_or_default();
-                self.folder_tree(ui, &folders);
-                let all_labels = self.page.as_ref().map(|p| p.labels.clone()).unwrap_or_default();
-                // Tags with no games in this folder are hidden, unless selected so they can be cleared.
-                let labels: Vec<_> = all_labels.iter().filter(|(name, games)| *games > 0 || self.filter.tag.as_ref() == Some(name)).cloned().collect();
-                ui.label(RichText::new("TAGS").size(11.0).strong().color(GREEN));
-                if all_labels.is_empty() {
-                    ui.small("Tag a game under its title, or a position under its notes.");
-                } else if labels.is_empty() {
-                    ui.small("No tagged games in this folder.");
-                }
-                let mut chosen = None;
-                egui::ScrollArea::vertical().id_salt("tags").max_height(84.0).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for (name, games) in &labels {
-                            let selected = self.filter.tag.as_ref() == Some(name);
-                            if tag_chip(ui, name, Some(&games.to_string()), selected).clicked() {
-                                chosen = Some(name.clone());
+                ui.separator();
+
+                if self.event_list.is_none() {
+                    let folder = self.filter.folder.and_then(|id| folders.iter().find(|f| f.id == id));
+                    if folder.is_some() || self.filter.tag.is_some() || self.filter.event.is_some() || !self.filter.source.is_empty() {
+                        let mut changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(folder) = folder
+                                && library_filter_chip(ui, "Folder", &folder.name)
+                            {
+                                self.filter.folder = None;
+                                changed = true;
                             }
+                            if let Some(tag) = &self.filter.tag
+                                && library_filter_chip(ui, "Tag", tag)
+                            {
+                                self.filter.tag = None;
+                                changed = true;
+                            }
+                            if !self.filter.source.is_empty()
+                                && library_filter_chip(ui, "PGN", &self.filter.source)
+                            {
+                                self.filter.source.clear();
+                                changed = true;
+                            }
+                            if let Some(event) = &self.filter.event
+                                && library_filter_chip(ui, "Event", event_name(event))
+                            {
+                                self.filter.event = None;
+                                changed = true;
+                            }
+                        });
+                        if changed {
+                            self.refresh(true);
                         }
-                    });
-                });
-                if let Some(name) = chosen {
-                    // Clicking the active tag again shows every tag's games.
-                    self.filter.tag = (self.filter.tag.as_ref() != Some(&name)).then_some(name);
-                    self.event_list = None;
-                    self.refresh(true);
+                    }
                 }
+
                 if let Some((query, events)) = &mut self.event_list {
-                    ui.add(
-                        egui::TextEdit::singleline(query)
-                            .hint_text("Filter events…")
-                            .desired_width(f32::INFINITY),
-                    );
                     let needle = query.to_lowercase();
                     let shown: Vec<_> = events
                         .iter()
                         .filter(|e| e.name.to_lowercase().contains(&needle))
                         .collect();
-                    ui.small(match shown.len() {
-                        0 if events.is_empty() => "No events yet.".into(),
-                        0 => "No matching events.".into(),
-                        1 => "1 event".into(),
-                        count => format!("{count} events"),
-                    });
+                    if shown.is_empty() {
+                        ui.label(RichText::new(if events.is_empty() {
+                            "No events yet."
+                        } else {
+                            "No matching events."
+                        }).color(MUTED));
+                    }
                     let mut chosen = None;
                     ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         egui::ScrollArea::vertical().id_salt("events").show_rows(
-                            ui, EVENT_CARD_HEIGHT, shown.len(), |ui, range| {
+                            ui, EVENT_ROW_HEIGHT, shown.len(), |ui, range| {
                                 for event in &shown[range] {
                                     let selected = self.filter.event.as_ref() == Some(&event.name);
-                                    if event_card(ui, event, selected).clicked() {
+                                    if event_row(ui, event, selected).clicked() {
                                         chosen = Some(event.name.clone());
                                     }
                                 }
@@ -1249,44 +1370,29 @@ impl App {
                     }
                     return;
                 }
-                let (rows, total, more) = self
-                    .page
-                    .as_ref()
-                    .map(|p| (p.rows.clone(), p.total, p.more))
-                    .unwrap_or_default();
-                ui.horizontal(|ui| {
-                    ui.small(format!("{total} games"));
-                    if self.searching {
-                        ui.spinner();
-                    }
-                    if total > 0 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button(RichText::new("Move all to folder").small(), |ui| {
-                                ui.small(format!("Moves the {total} games listed here"));
-                                if let Some(folder) = folder_picker(ui, &folders) {
-                                    self.move_games(None, folder);
-                                    ui.close();
-                                }
-                            });
-                        });
-                    }
-                });
+
+                let rows = self.page.as_ref().map(|p| p.rows.clone()).unwrap_or_default();
+                let paginated = self.cursors.len() > 1 || more;
+                let list = (
+                    "games", self.cursors.last(), &self.filter.query, &self.filter.source,
+                    self.filter.starred, &self.filter.event, self.filter.folder, &self.filter.tag,
+                );
                 egui::ScrollArea::vertical()
-                    .id_salt("games")
-                    .max_height((ui.available_height() - 55.0).max(100.0))
+                    .id_salt(list)
+                    .max_height(ui.available_height() - if paginated { 34.0 } else { 0.0 })
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         if rows.is_empty() && !self.searching {
                             ui.add_space(24.0);
                             ui.label(if self.page.as_ref().is_some_and(|p| p.all > 0) {
-                                "No matching games.\nTry another search or file."
+                                "No matching games."
                             } else {
-                                "A home for your chess.\nImport a PGN to get started."
+                                "Import a PGN to get started."
                             });
                         }
                         for row in rows {
                             let selected = self.loaded.as_ref().is_some_and(|g| g.id == row.id);
-                            let response = game_card(ui, &row, selected);
+                            let response = game_row(ui, &row, selected);
                             if response.clicked() {
                                 self.select(row.id);
                             }
@@ -1319,29 +1425,31 @@ impl App {
                             });
                         }
                     });
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.cursors.len() > 1 && !self.searching,
-                                egui::Button::new("← Back"),
-                            )
-                            .clicked()
-                        {
-                            self.cursors.pop();
-                            self.refresh(false);
-                        }
-                        ui.small(format!("Page {}", self.cursors.len()));
-                        if ui
-                            .add_enabled(more && !self.searching, egui::Button::new("Next →"))
-                            .clicked()
-                            && let Some(last) = self.page.as_ref().and_then(|p| p.rows.last())
-                        {
-                            self.cursors.push(last.id);
-                            self.refresh(false);
-                        }
+                if paginated {
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.cursors.len() > 1 && !self.searching,
+                                    egui::Button::new("← Back"),
+                                )
+                                .clicked()
+                            {
+                                self.cursors.pop();
+                                self.refresh(false);
+                            }
+                            ui.small(format!("Page {}", self.cursors.len()));
+                            if ui
+                                .add_enabled(more && !self.searching, egui::Button::new("Next →"))
+                                .clicked()
+                                && let Some(last) = self.page.as_ref().and_then(|p| p.rows.last())
+                            {
+                                self.cursors.push(last.id);
+                                self.refresh(false);
+                            }
+                        });
                     });
-                });
+                }
             });
     }
     fn play(&mut self, movement: Move) {
@@ -1712,7 +1820,7 @@ impl App {
             Ok(students) => {
                 let saved = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("PracticeStudent")) as i64;
                 let student = students.iter().map(|s| s.0).find(|&id| id == saved).or(students.first().map(|s| s.0));
-                self.practice_setup = Some(PracticeSetup { students, student, name: String::new(), most_missed: false, summary: None });
+                self.practice_setup = Some(PracticeSetup { students, student, name: String::new(), most_missed: false, summary: None, erase: false });
             }
             Err(e) => self.error = Some(format!("Could not read the students: {e}")),
         }
@@ -1809,6 +1917,8 @@ impl App {
             "Going back for the next line…"
         } else if p.expected().is_none() {
             "Line complete"
+        } else if your_turn && p.hint().is_some() {
+            "New move: follow the arrow"
         } else if your_turn {
             "Your move"
         } else {
@@ -1823,7 +1933,7 @@ impl App {
                 ui.label(RichText::new(text).italics().color(MUTED));
             }
         }
-        let show = ui.add_enabled(your_turn, egui::Button::new("Show move")).on_hover_text("Plays the book move; it counts as a mistake").clicked();
+        let show = ui.add_enabled(your_turn && p.hint().is_none(), egui::Button::new("Show move")).on_hover_text("Plays the book move; it counts as a mistake").clicked();
         if !your_turn && !p.todo.is_empty() {
             ui.ctx().request_repaint_after(p.wait.saturating_duration_since(Instant::now()));
         }
@@ -1835,7 +1945,7 @@ impl App {
         if new == 0 && due == 0 {
             ui.small("Nothing is due, so this is extra practice: right answers don't change the schedule.");
         }
-        ui.small("Missed moves come back first. Moves you know come back after 1, 3, 7, 16, 35 and 80 days.");
+        ui.small("A new move is shown with an arrow, then the line goes again without it. Missed moves come back first. Moves you know come back after 1, 3, 7, 16, 35 and 80 days.");
         if show {
             self.with_practice(|p, db, game, board, at| p.show_move(db, game, board, at, Instant::now()));
         }
@@ -2300,6 +2410,7 @@ impl App {
                         }
                         let mut rebuild = false;
                         let editable = self.play.is_none();
+                        let practising = self.play.as_ref().is_some_and(|p| p.practice.is_some());
                         if let Some(replay) = &self.replay {
                             let mut next = self.current;
                             egui::ScrollArea::vertical()
@@ -2319,6 +2430,7 @@ impl App {
                                         current: self.current,
                                         scroll: self.scrolled_node != Some(self.current),
                                         editable,
+                                        practising,
                                         next,
                                         rebuild: false,
                                         edited: false,
@@ -2335,7 +2447,6 @@ impl App {
                                     }
                                 });
                             let main = replay.line(0);
-                            let practising = self.play.as_ref().is_some_and(|p| p.practice.is_some());
                             if !main.contains(&self.current) && !practising && ui.button("Return to main line").clicked() {
                                 // Back to the game move the side line branched from.
                                 next = self.current;
@@ -2748,6 +2859,10 @@ impl App {
                     arrow(movement, Color32::from_rgba_unmultiplied(120, 80, 40, alpha), head, width);
                 }
             }
+            // Move practice: the student's next move, when it is new to them.
+            if let Some(hint) = self.play.as_ref().and_then(|p| p.practice.as_ref()).and_then(Practice::hint) {
+                arrow(hint, Color32::from_rgba_unmultiplied(CLOTH.r(), CLOTH.g(), CLOTH.b(), 200), cell * 0.36, cell * 0.14);
+            }
             // Engine lines as arrows over the pieces, weakest first so the best sits on top.
             // The legality check guards a stale evaluation.
             for line in self.lines.iter().rev().filter(|_| self.play.is_none()) {
@@ -3038,13 +3153,8 @@ impl eframe::App for App {
                 w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(90, 120, 96));
                 w.noninteractive.fg_stroke.color = Color32::from_rgb(140, 160, 140);
                 ui.horizontal(|ui| {
-                    ui.image((self.header_icon.id(), Vec2::splat(30.0)));
-                    embossed(ui, "CHESSLIB", 19.0, IVORY);
-                    ui.label(
-                        RichText::new(" /  A personal chess library")
-                            .size(12.0)
-                            .color(Color32::from_rgb(170, 187, 168)),
-                    );
+                    ui.image((self.header_icon.id(), Vec2::splat(27.0)));
+                    ui.label(RichText::new("ChessLib").size(17.0).color(IVORY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
@@ -3114,12 +3224,10 @@ impl eframe::App for App {
             });
         egui::TopBottomPanel::bottom("status")
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(FOLD).inner_margin(10))
+            .frame(egui::Frame::new().fill(LIBRARY_PAPER).inner_margin(egui::Margin::symmetric(12, 4)))
             .show(ctx, |ui| {
-                let rect = ui.max_rect().expand(10.0);
-                material(ui.painter(), &cloth, rect, Color32::from_rgb(232, 216, 190), 300.0);
-                ui.painter().hline(rect.x_range(), rect.top() + 0.5, egui::Stroke::new(1.0_f32, BEVEL));
-                ui.painter().hline(rect.x_range(), rect.top() + 1.5, egui::Stroke::new(1.0_f32, Color32::from_white_alpha(90)));
+                let rect = ui.max_rect().expand2(Vec2::new(12.0, 4.0));
+                ui.painter().hline(rect.x_range(), rect.top() + 0.5, egui::Stroke::new(1.0_f32, LIBRARY_RULE));
                 ui.horizontal(|ui| {
                     if self.importing {
                         ui.spinner();
@@ -3134,7 +3242,7 @@ impl eframe::App for App {
                         ui.spinner();
                         ui.label("Exporting PGN…");
                     } else {
-                        ui.small(&self.status);
+                        ui.label(RichText::new(&self.status).small().color(MUTED));
                     }
                 });
             });
@@ -3220,7 +3328,7 @@ impl eframe::App for App {
         }
         let side = if self.practice_color() == Color::White { "White" } else { "Black" };
         if let Some(setup) = &mut self.practice_setup {
-            let (mut start, mut cancel, mut add) = (false, false, false);
+            let (mut start, mut cancel, mut add, mut erase) = (false, false, false, false);
             egui::Window::new("Move practice")
                 .collapsible(false)
                 .resizable(false)
@@ -3257,6 +3365,16 @@ impl eframe::App for App {
                     });
                     if let Some((_, summary)) = setup.summary.as_ref().filter(|_| setup.student.is_some()) {
                         ui.label(summary);
+                        if setup.erase {
+                            let name = setup.students.iter().find(|s| Some(s.0) == setup.student).map_or("", |s| s.1.as_str());
+                            ui.label(format!("Erase {name}'s {side} progress in this game? Moves it shares with other games are erased there too."));
+                            ui.horizontal(|ui| {
+                                erase = ui.button("Erase").clicked();
+                                setup.erase = !erase && !ui.button("Keep").clicked();
+                            });
+                        } else {
+                            setup.erase = ui.button("Erase progress…").clicked();
+                        }
                     }
                     ui.horizontal(|ui| {
                         start = ui
@@ -3274,6 +3392,13 @@ impl eframe::App for App {
                         setup.name.clear();
                     }
                     Err(e) => self.error = Some(format!("Could not add the student: {e}")),
+                }
+            } else if erase && let Some(student) = setup.student {
+                let color = if self.flipped { Color::Black } else { Color::White };
+                let keys: Vec<_> = self.replay.as_ref().map(|r| practice::cards(r, color).into_iter().flatten().collect()).unwrap_or_default();
+                setup.summary = None;
+                if let Err(e) = library::erase_practice(&self.db, student, &keys) {
+                    self.error = Some(format!("Could not erase the progress: {e}"));
                 }
             } else if start && let Some(student) = setup.student {
                 let most_missed = setup.most_missed;
@@ -3770,15 +3895,6 @@ fn ribbon(painter: &egui::Painter, cloth: &egui::TextureHandle, x: f32, top: f32
     painter.vline(r - 1.0, top..=b - 1.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(150, 50, 0)));
 }
 
-/// Text pressed into cloth: a dark offset shadow under a light face.
-fn embossed(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
-    let galley = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(size), color);
-    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
-    ui.painter().galley_with_override_text_color(rect.min + Vec2::new(0.0, 1.0), galley.clone(), CLOTH_SHADOW);
-    ui.painter().galley(rect.min, galley, color);
-}
-
 /// Colour and badge symbol for a game-review verdict.
 fn quality_style(quality: engine::Quality) -> (Color32, &'static str) {
     match quality {
@@ -3808,6 +3924,8 @@ struct Sheet<'a> {
     /// Scroll the current move into view; only once per move, so the list can still be scrolled by hand.
     scroll: bool,
     editable: bool,
+    /// Move practice: the moves after the current one are the answers, so they are hidden.
+    practising: bool,
     next: usize,
     rebuild: bool,
     edited: bool,
@@ -3923,7 +4041,7 @@ impl Sheet<'_> {
         let tint = Color32::from_rgba_unmultiplied(203, 185, 155, 40);
         let color = if depth == 1 { RIBBON } else { BEVEL };
         if self.folded.contains(&parent) && !inside {
-            let mut summary: Vec<String> = lines.iter().take(3).map(|&c| replay.label(c)).collect();
+            let mut summary: Vec<String> = lines.iter().take(3).map(|&c| if self.hidden(c) { "…".into() } else { replay.label(c) }).collect();
             if lines.len() > 3 {
                 summary.push(format!("+{} more", lines.len() - 3));
             }
@@ -4012,6 +4130,11 @@ impl Sheet<'_> {
         tick.unwrap_or_default()
     }
 
+    /// In Move practice, a move after the current one: an answer still to find.
+    fn hidden(&self, id: usize) -> bool {
+        self.practising && std::iter::successors(self.replay.nodes[id].parent, |&n| self.replay.nodes[n].parent).any(|n| n == self.current)
+    }
+
     /// The note after a move, the PGN's comments among it, in the reader's grey; returns whether there was one.
     fn note(&self, ui: &mut egui::Ui, id: usize) -> bool {
         let Some(text) = self.loaded.notes.get(&id).map(|n| n.trim()).filter(|n| !n.is_empty()) else { return false };
@@ -4061,6 +4184,15 @@ impl Sheet<'_> {
         add(&mut job, RichText::new(&node.san).size(size).color(ink));
         if let Some((symbol, color, _)) = glyph {
             add(&mut job, RichText::new(symbol).size(size).strong().color(color));
+        }
+        if self.hidden(id) {
+            // A blank bar the size of the move, with no preview.
+            let galley = ui.painter().layout_job(job);
+            let pad = ui.spacing().button_padding;
+            let (rect, _) = ui.allocate_exact_size(cell.unwrap_or(galley.size() + 2.0 * pad), egui::Sense::hover());
+            let bar = egui::Rect::from_center_size(egui::pos2(rect.left() + pad.x + galley.size().x / 2.0, rect.center().y), galley.size() * Vec2::new(1.0, 0.7));
+            ui.painter().rect_filled(bar, 3, MUTED.gamma_multiply(0.3));
+            return rect;
         }
         // A diamond in the position's tag colour; notes show under their moves.
         let mut signs = egui::text::LayoutJob::default();
@@ -4278,6 +4410,48 @@ mod tests {
     use crate::pgn::Token;
 
     #[test]
+    fn practice_shows_new_moves_with_an_arrow_then_plays_the_line_again_from_memory() {
+        let book = pgn_reader::Reader::new("1. e4 e5 2. Nf3 *".as_bytes()).read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap().replay().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = library::open(&dir.path().join("db")).unwrap();
+        let anna = library::add_student(&db, "Anna").unwrap();
+        let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false);
+        let (mut game, mut clock, mut at) = (Game::default(), Instant::now(), 0);
+        let mut board = game.replay().unwrap();
+        macro_rules! step { () => {{ clock += Duration::from_secs(5); p.step(&mut game, &mut board, &mut at, clock).unwrap() }} }
+        macro_rules! try_move { ($san:expr) => {{
+            let movement = $san.parse::<shakmaty::san::San>().unwrap().to_move(board.nodes[at].position.as_ref().unwrap()).unwrap();
+            p.try_move(&db, &mut game, &mut board, &mut at, movement, clock).unwrap();
+        }} }
+        let hint = |p: &Practice| p.hint().map(|m| m.to_uci(shakmaty::CastlingMode::Standard).to_string());
+
+        step!();
+        assert_eq!(hint(&p).as_deref(), Some("e2e4"));
+        try_move!("d4");
+        assert!(p.feedback.contains("Follow the arrow") && p.score == (0, 0, 0), "a wrong move along the arrow isn't a mistake");
+        try_move!("e4");
+        step!();
+        assert_eq!(hint(&p).as_deref(), Some("g1f3"));
+        try_move!("Nf3");
+        assert!(p.feedback.contains("again without arrows"));
+        assert!(library::practice_record(&db, anna).unwrap().is_empty(), "moves played along the arrow aren't answers");
+
+        // The same line again, from the start, with no arrows; now the answers count.
+        step!();
+        assert_eq!((p.line, p.todo.as_slice()), (0, [0].as_slice()));
+        while p.rewinding {
+            step!();
+        }
+        assert_eq!(at, 0);
+        assert!(p.your_turn() && p.hint().is_none());
+        try_move!("e4");
+        step!();
+        try_move!("Nf3");
+        assert_eq!((p.score, p.todo.len()), ((1, 2, 0), 0));
+        assert_eq!(library::practice_record(&db, anna).unwrap().len(), 2);
+    }
+
+    #[test]
     fn practice_counts_a_miss_once_then_goes_back_for_it_and_on_to_new_lines() {
         let pgn = "1. e4 e5 (1... c5 2. Nf3) 2. Nf3 (2. Bc4) Nc6 3. Bc4 *";
         let book = pgn_reader::Reader::new(pgn.as_bytes()).read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap().replay().unwrap();
@@ -4285,6 +4459,7 @@ mod tests {
         let db = library::open(&dir.path().join("db")).unwrap();
         let anna = library::add_student(&db, "Anna").unwrap();
         let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false);
+        p.shown = p.cards.iter().flatten().cloned().collect(); // as if every new move's arrow was seen already
         assert_eq!(p.lines.len(), 3);
         let mut game = Game::default();
         let mut board = game.replay().unwrap();
@@ -4556,10 +4731,48 @@ mod tests {
     }
 }
 
-const EVENT_CARD_HEIGHT: f32 = 64.0;
+const EVENT_ROW_HEIGHT: f32 = 58.0;
 const CARD_SAGE: Color32 = Color32::from_rgb(106, 135, 108);
 
-fn event_card(ui: &mut egui::Ui, event: &library::EventRow, selected: bool) -> egui::Response {
+fn library_tab(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let label = RichText::new(label).size(13.0).color(if selected { GREEN } else { MUTED });
+    let response = ui.add(egui::Button::selectable(selected, label).frame(false));
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().hline(
+            response.rect.x_range(),
+            response.rect.bottom(),
+            egui::Stroke::new(if selected { 2.0_f32 } else { 1.0 }, GREEN),
+        );
+    }
+    response
+}
+
+fn library_filter_chip(ui: &mut egui::Ui, kind: &str, value: &str) -> bool {
+    let label = format!("{kind}: {value}");
+    ui.add(egui::Button::new(RichText::new(&label).size(12.0))
+        .right_text("×")
+        .fill(LIBRARY_SELECTION)
+        .truncate())
+        .on_hover_text(format!("Clear {label}"))
+        .clicked()
+}
+
+fn paint_library_row(painter: &egui::Painter, response: &egui::Response, selected: bool) {
+    let rect = response.rect;
+    if selected || response.hovered() {
+        let fill = if selected { LIBRARY_SELECTION } else { Color32::from_rgb(241, 238, 230) };
+        painter.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 5, fill);
+    }
+    if selected {
+        painter.vline(rect.left() + 1.0, rect.top() + 5.0..=rect.bottom() - 5.0, egui::Stroke::new(2.0_f32, GREEN));
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect.shrink(1.0), 5, egui::Stroke::new(1.0_f32, GREEN), egui::StrokeKind::Inside);
+    }
+    painter.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0_f32, LIBRARY_RULE));
+}
+
+fn event_row(ui: &mut egui::Ui, event: &library::EventRow, selected: bool) -> egui::Response {
     let name = event_name(&event.name);
     let first = event.first.as_deref().and_then(pretty_date);
     let last = event.last.as_deref().and_then(pretty_date);
@@ -4572,42 +4785,24 @@ fn event_card(ui: &mut egui::Ui, event: &library::EventRow, selected: bool) -> e
     let count = format!("{} {unit}", event.games);
     let details = || format!("{name}\n{dates} · {count}");
     let width = ui.available_width();
-    let (_, rect) = ui.allocate_space(Vec2::new(width, EVENT_CARD_HEIGHT));
-    let response = ui.interact(
-        rect,
-        ui.make_persistent_id(("event", &event.name)),
-        egui::Sense::click(),
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            details(),
-        )
-    });
+    let (_, rect) = ui.allocate_space(Vec2::new(width, EVENT_ROW_HEIGHT));
+    let response = ui.interact(rect, ui.make_persistent_id(("event", &event.name)), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, details()));
     let painter = ui.painter();
-    paint_list_card(painter, &response, selected);
-    let left = rect.left() + 13.0;
-    let title = card_text(painter, name, 13.5, INK, width - 26.0, 2);
-    let title_elided = title.elided;
-    painter.galley(egui::pos2(left, rect.top() + 8.0), title, INK);
+    paint_library_row(painter, &response, selected);
 
-    let count = card_text(painter, &count, 11.0, GREEN, 100.0, 1);
-    let badge = paint_card_badge(
-        painter,
-        egui::pos2(rect.right() - 13.0, rect.bottom() - 15.0),
-        count,
-        selected,
-    );
-    let date = card_text(painter, &dates, 11.0, GREEN, badge.left() - left - 8.0, 1);
-    let date_elided = date.elided;
-    painter.galley(egui::pos2(left, badge.center().y - date.size().y / 2.0), date, GREEN);
-    if title_elided || date_elided {
-        response.on_hover_text(details())
-    } else {
-        response
-    }
+    let left = rect.left() + 9.0;
+    let right = rect.right() - 9.0;
+    let title = card_text(painter, name, 13.5, INK, right - left, 2);
+    let count = card_text(painter, &count, 11.0, GREEN, 90.0, 1);
+    let count_x = right - count.size().x;
+    let dates = card_text(painter, &dates, 11.0, MUTED, count_x - left - 8.0, 1);
+    let truncated = title.elided || dates.elided;
+    let meta_y = rect.bottom() - dates.size().y - 5.0;
+    painter.galley(egui::pos2(left, rect.top() + 5.0), title, INK);
+    painter.galley(egui::pos2(left, meta_y), dates, MUTED);
+    painter.galley(egui::pos2(count_x, meta_y), count, GREEN);
+    if truncated { response.on_hover_text(details()) } else { response }
 }
 
 fn card_text(
@@ -4662,24 +4857,6 @@ fn paint_list_card(painter: &egui::Painter, response: &egui::Response, selected:
     }
 }
 
-fn paint_card_badge(
-    painter: &egui::Painter,
-    right_center: egui::Pos2,
-    text: Arc<egui::Galley>,
-    selected: bool,
-) -> egui::Rect {
-    let size = Vec2::new(text.size().x + 14.0, 20.0);
-    let badge = egui::Rect::from_min_size(right_center - Vec2::new(size.x, size.y / 2.0), size);
-    let fill = if selected {
-        Color32::from_rgb(199, 215, 187)
-    } else {
-        Color32::from_rgb(234, 223, 203)
-    };
-    painter.rect_filled(badge, 5, fill);
-    painter.galley(badge.center() - text.size() / 2.0, text, GREEN);
-    badge
-}
-
 fn jump_card(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Response {
     let name = if row.title.is_empty() {
         format!("{}  —  {}", row.white, row.black)
@@ -4723,144 +4900,149 @@ fn jump_card(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Res
     response.on_hover_text(details())
 }
 
-fn game_card(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Response {
-    let white = if row.white.is_empty() {
-        "?"
-    } else {
-        &row.white
-    };
-    let black = if row.black.is_empty() {
-        "?"
-    } else {
-        &row.black
-    };
-    // A titled line or position leads with its title; players and event follow only when known.
-    let known = |s: &str| !s.trim_matches([' ', '?']).is_empty();
+fn game_row(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Response {
+    let display_name = |name: &str| !name.trim_matches([' ', '?']).is_empty();
+    let white = if display_name(&row.white) { row.white.as_str() } else { "?" };
+    let black = if display_name(&row.black) { row.black.as_str() } else { "?" };
     let titled = !row.title.is_empty();
-    let show_names = !titled || known(&row.white) || known(&row.black);
-    let event = event_name(&row.event);
-    let show_result = !row.result.is_empty() && row.result != "*";
+    let show_names = !titled || white != "?" || black != "?";
+    let title = titled.then_some(row.title.as_str());
+    let event = display_name(&row.event).then_some(row.event.as_str());
     let date = pretty_date(&row.date);
-    let metadata = [date.as_deref(), Some(row.eco.as_str())]
-        .into_iter()
-        .flatten()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ·  ");
+    let score = match row.result.as_str() {
+        "1/2-1/2" => "½–½",
+        "1-0" => "1–0",
+        "0-1" => "0–1",
+        "*" => "",
+        score => score,
+    };
+
     let width = ui.available_width();
     let painter = ui.painter().clone();
-    let layout = |text, size, color, max_width, max_rows| {
-        card_text(&painter, text, size, color, max_width, max_rows)
-    };
-    let reserve = if row.starred { 20.0 } else { 0.0 } + if show_result { 63.0 } else { 0.0 };
-    let title_line = titled.then(|| layout(&row.title, 15.0, INK, width - 26.0 - reserve, 2));
-    let event_line = (!titled || known(&row.event)).then(|| layout(event, 11.5, MUTED, width - 26.0, 2));
-    let title_height = title_line.as_ref().map_or(0.0, |g| g.size().y + 4.0);
-    let names_height = if show_names { 36.0 } else { 0.0 };
-    let event_height = event_line.as_ref().map_or(0.0, |g| g.size().y);
-    let metadata_height = if metadata.is_empty() { 0.0 } else { 16.0 };
-    let tags_height = if row.labels.is_empty() { 0.0 } else { 26.0 };
-    let (_, rect) = ui.allocate_space(Vec2::new(
-        width,
-        14.0 + title_height + names_height + event_height + metadata_height + tags_height,
-    ));
+    let score = card_text(&painter, score, 12.0, GREEN, 50.0, 1);
+    let star_space = if row.starred { 17.0 } else { 0.0 };
+    let score_space = if score.is_empty() { 0.0 } else { score.size().x + 9.0 };
+    let content_width = width - 18.0;
+    let top_width = (content_width - star_space - score_space).max(24.0);
+
+    let title = title.map(|title| card_text(&painter, title, 14.0, INK, top_width, 1));
+    let name_width = if titled { content_width } else { top_width };
+    let names = show_names.then(|| {
+        let white = card_text(&painter, white, 13.0, INK, name_width - 13.0, 1);
+        let black = card_text(&painter, black, 13.0, INK, name_width - 13.0, 1);
+        (white, black)
+    });
+    let one_line = names.as_ref().is_some_and(|(white, black)| {
+        !white.elided && !black.elided && white.size().x + black.size().x + 35.0 <= name_width
+    });
+    let date = date.map(|date| card_text(&painter, &date, 11.0, MUTED, content_width, 1));
+    let date_space = date.as_ref().map_or(0.0, |date| date.size().x + 10.0);
+    let event = event.map(|event| card_text(&painter, event, 11.0, MUTED, content_width - date_space, 1));
+    let title_height = title.as_ref().map_or(0.0, |title| title.size().y + 2.0);
+    let names_height = names.as_ref().map_or(0.0, |(white, black)| {
+        if one_line { white.size().y.max(black.size().y) } else { white.size().y + black.size().y + 1.0 }
+    });
+    let meta_height = date.as_ref().or(event.as_ref()).map_or(0.0, |meta| meta.size().y + 3.0);
+    let (_, rect) = ui.allocate_space(Vec2::new(width, 14.0 + title_height + names_height + meta_height));
     let response = ui.interact(rect, ui.make_persistent_id(row.id), egui::Sense::click());
     let details = || {
-        format!(
-            "{}{}White: {white}\nBlack: {black}\n{event}\n{metadata}\n{}{}",
-            if titled { format!("{}\n", row.title) } else { String::new() },
-            if row.starred { "Favourite\n" } else { "" },
-            row.result,
-            if row.labels.is_empty() { String::new() } else { format!("\nTags: {}", row.labels.join(", ")) },
-        )
+        [
+            Some(row.title.as_str()),
+            row.starred.then_some("Favourite"),
+            show_names.then_some(white),
+            show_names.then_some(black),
+            Some(row.event.as_str()),
+            date.as_ref().map(|date| date.text()),
+            Some(row.eco.as_str()),
+            Some(row.result.as_str()),
+            (!row.labels.is_empty()).then(|| row.labels.join(", ")).as_deref(),
+        ]
+        .into_iter().flatten().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
     };
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            details(),
-        )
-    });
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, details()));
     if !ui.is_rect_visible(rect) {
         return response;
     }
+    paint_library_row(&painter, &response, selected);
 
-    paint_list_card(&painter, &response, selected);
-
-    let left = rect.left() + 13.0;
-    let mut right = rect.right() - 13.0;
-    // Star and result sit level with the title, or between the two names.
-    let matchup_y = rect.top() + if titled { 16.0 } else { 24.0 };
+    let left = rect.left() + 9.0;
+    let right = rect.right() - 9.0;
+    let top = rect.top() + 7.0;
+    if !score.is_empty() {
+        painter.galley(egui::pos2(right - score.size().x, top), score, GREEN);
+    }
     if row.starred {
-        painter.text(
-            egui::pos2(right, matchup_y),
-            egui::Align2::RIGHT_CENTER,
-            "★",
-            egui::FontId::proportional(13.0),
-            RIBBON,
-        );
-        right -= 20.0;
+        painter.text(egui::pos2(right - score_space, top), egui::Align2::RIGHT_TOP, "★", egui::FontId::proportional(13.0), RIBBON);
     }
-    let mut truncated = event_line.as_ref().is_some_and(|g| g.elided) || title_line.as_ref().is_some_and(|g| g.elided);
-    if show_result {
-        let score = layout(&row.result, 12.0, GREEN, 54.0, 1);
-        truncated |= score.elided;
-        let badge = paint_card_badge(&painter, egui::pos2(right, matchup_y), score, selected);
-        right = badge.left() - 9.0;
+    if let Some(title) = title {
+        painter.galley(egui::pos2(left, top), title, INK);
     }
-    let mut y = rect.top() + 6.0;
-    if let Some(title) = title_line {
-        let height = title.size().y;
-        painter.galley(egui::pos2(left, y), title, INK);
-        y += height + 4.0;
-    }
-    let names_top = y;
-    if show_names {
-        y += 36.0;
-    }
-    for (name, y, marker) in [
-        (white, names_top + 9.0, PAPER),
-        (black, names_top + 27.0, GREEN),
-    ]
-    .into_iter()
-    .filter(|_| show_names)
-    {
-        let center = egui::pos2(left + 4.0, y);
-        painter.circle(center, 3.4, marker, egui::Stroke::new(1.0_f32, CARD_SAGE));
-        let name = layout(name, 13.5, INK, right - left - 16.0, 1);
-        truncated |= name.elided;
-        painter.galley(egui::pos2(left + 16.0, y - name.size().y / 2.0), name, INK);
-    }
-    let metadata_y = y + event_line.as_ref().map_or(0.0, |g| g.size().y + 3.0);
-    if let Some(event_line) = event_line {
-        painter.galley(egui::pos2(left, y), event_line, MUTED);
-    }
-    if !metadata.is_empty() {
-        let line = layout(&metadata, 11.0, GREEN, width - 26.0, 1);
-        truncated |= line.elided;
-        painter.galley(egui::pos2(left, metadata_y), line, GREEN);
-    }
-    // Tags in one row along the bottom; those that do not fit become "+N".
-    let mut x = left;
-    for (i, name) in row.labels.iter().enumerate() {
-        let pill = Pill::new(&painter, name, None, 120.0);
-        let room = rect.right() - 13.0 - x - if i + 1 < row.labels.len() { 30.0 } else { 0.0 };
-        if pill.size().x > room {
-            let more = layout(&format!("+{}", row.labels.len() - i), 11.0, MUTED, 40.0, 1);
-            painter.galley(egui::pos2(x, rect.bottom() - 17.0 - more.size().y / 2.0), more, MUTED);
-            truncated = true;
-            break;
+    if let Some((white, black)) = names {
+        let y = top + title_height;
+        let (black_x, black_y) = if one_line {
+            (left + white.size().x + 22.0, y)
+        } else {
+            (left, y + white.size().y + 1.0)
+        };
+        for (name, x, y, marker) in [(white, left, y, LIBRARY_PAPER), (black, black_x, black_y, GREEN)] {
+            painter.circle(egui::pos2(x + 4.0, y + name.size().y / 2.0), 3.0, marker, egui::Stroke::new(1.0_f32, CARD_SAGE));
+            painter.galley(egui::pos2(x + 13.0, y), name, INK);
         }
-        let size = pill.size();
-        x += size.x + 5.0;
-        pill.paint(&painter, egui::Rect::from_min_size(egui::pos2(x - size.x - 5.0, rect.bottom() - 17.0 - size.y / 2.0), size), 0);
     }
-    if truncated {
-        response.on_hover_text(details())
-    } else {
-        response
+    let meta_y = top + title_height + names_height + 3.0;
+    if let Some(event) = event {
+        painter.galley(egui::pos2(left, meta_y), event, MUTED);
     }
+    if let Some(date) = &date {
+        painter.galley(egui::pos2(right - date.size().x, meta_y), date.clone(), MUTED);
+    }
+    response.on_hover_text(details())
+}
+
+#[cfg(test)]
+#[test]
+fn library_game_row_reflows_without_overlapping_text() {
+    let row = library::Row {
+        id: 1,
+        title: String::new(),
+        white: "Valainis, Alberts".into(),
+        black: "Zavalnijs, Grigorijs".into(),
+        event: "2026. gada Latvijas jauniešu čempionāts blicā".into(),
+        date: "2026.11.29".into(),
+        eco: "B01".into(),
+        result: "1/2-1/2".into(),
+        starred: true,
+        labels: vec!["Review".into()],
+        folder_path: None,
+    };
+    let mut heights = Vec::new();
+    for width in [212.0, 400.0] {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 200.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                rect = game_row(ui, &row, true).rect;
+            });
+        });
+        assert_eq!(rect.width(), width);
+        heights.push(rect.height());
+        let text: Vec<_> = output.shapes.iter().filter_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape { Some(text) } else { None }
+        }).collect();
+        assert_eq!(text.len(), 6);
+        assert!(text.iter().any(|text| text.galley.text() == "29 Nov 2026" && !text.galley.elided));
+        for (index, shape) in text.iter().enumerate() {
+            let bounds = shape.visual_bounding_rect();
+            assert!(rect.contains_rect(bounds), "{:?} escapes the row", shape.galley.text());
+            for other in &text[index + 1..] {
+                assert!(!bounds.intersects(other.visual_bounding_rect()), "{:?} overlaps {:?}", shape.galley.text(), other.galley.text());
+            }
+        }
+    }
+    assert!(heights[0] > heights[1]);
 }
 
 /// Event, date and result under the game's heading, leaving out what PGN marks unknown; a titled game adds its players.

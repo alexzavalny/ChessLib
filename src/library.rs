@@ -397,6 +397,18 @@ pub fn save_practice(db: &Connection, student: i64, key: &crate::practice::Key, 
     )?;
     Ok(())
 }
+/// Forgets the student's record for these moves, as if never tried.
+pub fn erase_practice(db: &Connection, student: i64, keys: &[crate::practice::Key]) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    {
+        let mut delete = tx.prepare("DELETE FROM practice WHERE student = ? AND position = ? AND move = ?")?;
+        for key in keys {
+            delete.execute(params![student, key.0, key.1])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
 pub fn last_id(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT coalesce(max(id), 0) FROM games", [], |r| r.get(0))?)
 }
@@ -640,6 +652,12 @@ mod tests {
         assert_eq!(practice_record(&db, anna).unwrap().get(&key), Some(&card));
         assert!(practice_record(&db, ben).unwrap().is_empty());
         assert_eq!(students(&db).unwrap(), [(anna, "Anna".to_owned()), (ben, "Ben".to_owned())]);
+        let other = ("8/8/8/8/8/8/8/K6k w - -".to_owned(), "a1a2".to_owned());
+        save_practice(&db, anna, &other, &card).unwrap();
+        save_practice(&db, ben, &key, &card).unwrap();
+        erase_practice(&db, anna, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(practice_record(&db, anna).unwrap().keys().collect::<Vec<_>>(), [&other], "only the given moves go");
+        assert_eq!(practice_record(&db, ben).unwrap().len(), 1, "other students keep theirs");
     }
     #[test]
     fn delete_removes_game_from_search() {
