@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use shakmaty::{Chess, Color, EnPassantMode, Move, Position, fen::Fen, san::SanPlus, uci::UciMove};
+use shakmaty::{Bitboard, Chess, Color, EnPassantMode, Move, Position, Role, fen::Fen, san::SanPlus, uci::UciMove};
 use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
@@ -266,6 +266,7 @@ fn position_command(initial: &Chess, moves: &[Move]) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Quality {
+    Brilliant,
     Best,
     Good,
     Inaccuracy,
@@ -275,6 +276,7 @@ pub enum Quality {
 impl Quality {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Brilliant => "Brilliant",
             Self::Best => "Best",
             Self::Good => "Good",
             Self::Inaccuracy => "Inaccuracy",
@@ -320,7 +322,9 @@ fn classify(
     after: &Evaluation,
     white: bool,
     best: bool,
+    sacrificed: i32,
 ) -> (Quality, f64, f64) {
+    let mover = |e: &Evaluation| if white { e.white_chance } else { 100.0 - e.white_chance };
     let loss =
         ((before.white_chance - after.white_chance) * if white { 1.0 } else { -1.0 }).max(0.0);
     // Lichess's published move formula; our game score is a simple mean, not their game metric.
@@ -335,12 +339,52 @@ fn classify(
         Quality::Mistake
     } else if loss >= 5.0 {
         Quality::Inaccuracy
+    // Chess.com's idea: a piece (not a pawn) given up for the best move, while not already winning nor left losing.
+    } else if sacrificed >= 2 && (best || loss < 1.0) && mover(before) < 90.0 && mover(after) >= 40.0 {
+        Quality::Brilliant
     } else if best {
         Quality::Best
     } else {
         Quality::Good
     };
     (quality, accuracy, loss)
+}
+
+fn value(role: Role) -> i32 {
+    match role {
+        Role::Pawn => 1,
+        Role::Knight | Role::Bishop => 3,
+        Role::Rook => 5,
+        Role::Queen => 9,
+        Role::King => 0,
+    }
+}
+
+/// What the side to move could win with one capture on each of `squares`, summed: the victim's value, less the
+/// capturer's when the square is defended. A one-move look, not a full exchange.
+fn hanging(position: &Chess, squares: Bitboard) -> i32 {
+    let board = position.board();
+    let mut gain = [0; 64];
+    for m in position.legal_moves() {
+        let (Some(victim), Some(from)) = (m.capture(), m.from()) else { continue };
+        if !squares.contains(m.to()) {
+            continue;
+        }
+        let defended = board.attacks_to(m.to(), !position.turn(), board.occupied().without(from)).any();
+        let take = value(victim) - if defended { value(m.role()) } else { 0 };
+        gain[m.to() as usize] = gain[m.to() as usize].max(take);
+    }
+    gain.iter().sum()
+}
+
+/// Material the move from `before` to `after` offers with the piece it moved: what taking it would win, less what it
+/// already stood to lose where it was and what the move won. Zero for a reply to check, which is forced, not offered.
+fn sacrifice(before: &Chess, after: &Chess) -> i32 {
+    let Ok(threats) = before.clone().swap_turn() else { return 0 };
+    let us = before.turn();
+    let (was, is) = (before.board().by_color(us), after.board().by_color(us));
+    let balance = |p: &Chess| p.board().iter().map(|(_, piece)| value(piece.role) * if piece.color == us { 1 } else { -1 }).sum::<i32>();
+    hanging(after, is & !was) - hanging(&threats, was & !is) - (balance(after) - balance(before))
 }
 
 /// White's winning chances in percent for an evaluation in centipawns from White's side.
@@ -383,7 +427,7 @@ pub fn pgn_report(positions: &[(usize, Chess)], eval: impl Fn(usize) -> Option<E
         };
         let after = eval(*node).or_else(mate)?;
         let white = pair[0].1.turn() == Color::White;
-        let (quality, accuracy, loss) = classify(before.as_ref().unwrap_or(&after), &after, white, false);
+        let (quality, accuracy, loss) = classify(before.as_ref().unwrap_or(&after), &after, white, false, sacrifice(&pair[0].1, position));
         report.moves.push(ReviewedMove { node: *node, white, quality, accuracy, loss, score: after.score.clone(), best: String::new(), depth: after.depth });
         before = Some(after);
     }
@@ -436,7 +480,7 @@ fn review(
             |_| {},
         )?;
         let white = previous.turn() == Color::White;
-        let (quality, accuracy, loss) = classify(&before, &after, white, before.best == Some(movement));
+        let (quality, accuracy, loss) = classify(&before, &after, white, before.best == Some(movement), sacrifice(previous, position));
         report.moves.push(ReviewedMove {
             node: *node,
             white,
@@ -646,7 +690,7 @@ mod tests {
         ] {
             let mut after = before.clone();
             after.white_chance -= loss;
-            let (got, accuracy, actual_loss) = classify(&before, &after, true, true);
+            let (got, accuracy, actual_loss) = classify(&before, &after, true, true, 0);
             assert_eq!(got, quality);
             assert!((actual_loss - loss).abs() < 1e-9);
             assert!((0.0..=100.0).contains(&accuracy));
@@ -654,11 +698,16 @@ mod tests {
         let mut after = before.clone();
         after.white_chance = 75.0;
         assert_eq!(
-            classify(&before, &after, false, true).0,
+            classify(&before, &after, false, true, 0).0,
             Quality::Blunder
         );
-        assert_eq!(classify(&before, &after, true, true).1, 100.0);
-        assert_eq!(classify(&before, &before, true, false).0, Quality::Good);
+        assert_eq!(classify(&before, &after, true, true, 0).1, 100.0);
+        assert_eq!(classify(&before, &before, true, false, 0).0, Quality::Good);
+        assert_eq!(classify(&before, &before, true, true, 2).0, Quality::Brilliant);
+        assert_eq!(classify(&before, &before, true, true, 1).0, Quality::Best, "a pawn is no brilliancy");
+        let mut won = before.clone();
+        won.white_chance = 95.0;
+        assert_eq!(classify(&won, &won, true, true, 3).0, Quality::Best, "already winning");
         let report = Report {
             moves: vec![ReviewedMove {
                 node: 1,
@@ -678,6 +727,28 @@ mod tests {
         let restored: Report =
             serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(restored.accuracy(false), Some(20.0));
+    }
+
+    #[test]
+    fn sacrifice_counts_material_newly_offered() {
+        let given = |fen: &str, uci: &str| {
+            let before: Chess = fen.parse::<Fen>().unwrap().into_position(shakmaty::CastlingMode::Standard).unwrap();
+            let mut after = before.clone();
+            after.play_unchecked(uci.parse::<UciMove>().unwrap().to_move(&before).unwrap());
+            sacrifice(&before, &after)
+        };
+        // Bxh7+: a bishop for a pawn.
+        assert_eq!(given("r1bq1rk1/pppn1ppp/4p3/3pP3/3P4/3B1N2/PPP2PPP/RNBQK2R w KQ - 0 1", "d3h7"), 2);
+        // Bxc6 trades a bishop for a knight.
+        assert!(given("r1bqkbnr/1ppp1ppp/p1n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4", "b5c6") < 2);
+        // Saving the queen from a fork leaves the rook, which was lost anyway.
+        assert!(given("4k3/8/8/8/8/2n5/8/1R1Q2K1 w - - 0 1", "d1f3") < 2);
+        // Rg7+: the rook for the knight, though the check also stops Rxh6.
+        assert_eq!(given("8/4k2p/1p2nr1P/p3N3/4p3/4K3/PPP5/6R1 w - - 4 50", "g1g7"), 2);
+        // An attacked knight moving to another attacked square was lost anyway.
+        assert_eq!(given("4k3/8/3p4/1p6/N7/8/8/4K3 w - - 0 1", "a4c5"), 0);
+        // The Queen's Gambit offers only a pawn.
+        assert_eq!(given("rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2", "c2c4"), 1);
     }
 
     #[test]
