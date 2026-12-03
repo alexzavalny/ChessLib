@@ -89,6 +89,7 @@ ChessLib communicates with Stockfish over UCI and uses one engine thread and 64 
 - **Draw on the board:** right-drag for an arrow, right-click a square for a circle; hold Shift, Option or both for red, blue or yellow. Drawing a shape again removes it, and a left click on the board clears them all. Drawings are saved with each move, and each game remembers whether you flipped its board.
 - Write notes at the starting position or after any move, including variations. Moves, variations, notes, arrows and position tags are not saved until you choose **Save** (⌘S); **Discard** goes back to the last saved version. Opening another game, a new board, play, training, move practice, an export, another library folder, closing the window or ⌘Q first asks to **Save**, **Discard** or **Cancel**. Favourites, game tags and the board's orientation save at once. If saving fails, edits remain open and closing is blocked.
 - **File ▸ Export Game…** writes the selected game. **File ▸ Export Results…** writes every game matching the current filters, across all pages. Both include your notes, original annotations, NAGs, imported variations and newly added lines.
+- **File ▸ Copy Board Image…** (⇧⌘C) previews the position on the board as a picture and copies it to the clipboard, ready to paste into a chat or document. Tick what it shows: coordinates, the last move, your arrows and circles, the review mark (with the better move for a poor one), the evaluation bar, and the players and move above the board. The picture follows the board's orientation, and your choices are remembered. It is copied at your screen's resolution.
 - Imports run in the background. **Stop** retains completed work. Reimporting the same parsed game skips it without overwriting notes.
 
 </details>
@@ -136,6 +137,7 @@ Hover a button to see its shortcut. A shortcut works while its button is on scre
 | ⌘O / ⌘N / ⌘S / ⌘P | Import PGN / New board / Save / Jump to a game |
 | ⇧⌘S | Save to library (unsaved board) |
 | ⌘E / ⇧⌘E | Export game / Export results |
+| ⇧⌘C | Copy board image (File menu) |
 | ⌘B / ⌘D | Board editor / Favourite |
 | ⌘F / Esc | Toggle board fullscreen / Exit fullscreen |
 | ⇧⌘F | Copy FEN |

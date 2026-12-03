@@ -32,6 +32,9 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("ChessLib")
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
             .with_inner_size([1380.0, 880.0])
             .with_min_inner_size([1080.0, 720.0]),
         // Exit with the window instead of returning: keeping AppKit's loop alive past the closed window

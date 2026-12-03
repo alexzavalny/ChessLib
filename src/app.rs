@@ -337,11 +337,12 @@ define_class!(
 const IMPORT: isize = 0;
 const EXPORT_GAME: isize = 1;
 const EXPORT_RESULTS: isize = 2;
+const COPY_IMAGE: isize = 3;
 
-/// File ▸ Import PGN… (⌘O), Export Game… (⌘E) and Export Results… (⇧⌘E) in the macOS menu bar.
+/// File ▸ Import PGN… (⌘O), Export Game… (⌘E), Export Results… (⇧⌘E) and Copy Board Image… (⇧⌘C) in the macOS menu bar.
 struct FileMenu {
     target: Retained<MenuTarget>,
-    items: [Retained<NSMenuItem>; 3],
+    items: [Retained<NSMenuItem>; 4],
 }
 
 impl FileMenu {
@@ -367,10 +368,12 @@ impl FileMenu {
         // An uppercase key equivalent adds Shift.
         let game = add(ns_string!("Export Game…"), ns_string!("e"), EXPORT_GAME);
         let results = add(ns_string!("Export Results…"), ns_string!("E"), EXPORT_RESULTS);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let image = add(ns_string!("Copy Board Image…"), ns_string!("C"), COPY_IMAGE);
         let file = NSMenuItem::new(mtm);
         file.setSubmenu(Some(&menu));
         bar.addItem(&file);
-        Some(Self { target, items: [import, game, results] })
+        Some(Self { target, items: [import, game, results, image] })
     }
 }
 
@@ -511,6 +514,10 @@ pub struct App {
     open_imported: bool,
     exporting: bool,
     file_menu: Option<FileMenu>,
+    /// Copy Board Image: Some while its dialog is open, holding the preview's rect once Copy has asked for a screenshot.
+    board_image: Option<Option<egui::Rect>>,
+    /// What the board image includes, in the order of `IMAGE_PARTS`.
+    image_parts: [bool; 6],
     progress: ImportStats,
     cancel: Arc<AtomicBool>,
 }
@@ -698,6 +705,11 @@ impl App {
             open_imported: false,
             exporting: false,
             file_menu: FileMenu::new(&cc.egui_ctx),
+            board_image: None,
+            image_parts: {
+                let hidden = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("BoardImageHidden"));
+                std::array::from_fn(|i| hidden & (1 << i) == 0)
+            },
             progress: ImportStats::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         };
@@ -1067,6 +1079,7 @@ impl App {
             && match tag {
                 IMPORT => !self.importing,
                 EXPORT_GAME => !self.exporting && self.loaded.is_some() && self.play.is_none(),
+                COPY_IMAGE => self.replay.is_some(),
                 _ => !self.exporting,
             }
     }
@@ -2366,6 +2379,150 @@ impl App {
         }
     }
 
+    /// The open game's heading: its Title header, else its players; "Analysis board" for an unsaved board.
+    fn game_title(&self) -> Option<String> {
+        self.loaded.as_ref().map(|loaded| if loaded.id < 0 { "Analysis board".into() } else if !loaded.game.tag("Title").is_empty() { loaded.game.tag("Title").to_owned() } else { format!("{} — {}",loaded.game.tag("White"),loaded.game.tag("Black")) })
+    }
+
+    /// The game review's verdict on the move just played, the square it landed on, and the engine's choice when it differs.
+    fn verdict(&self) -> Option<(engine::Quality, Square, Option<Move>)> {
+        let replay = self.replay.as_ref()?;
+        let review = self.loaded.as_ref()?.game.review.as_ref()?.moves.iter().find(|m| m.node == self.current)?;
+        let before = replay.nodes[replay.nodes[self.current].parent?].position.as_ref()?;
+        let played = parse_san(before, &replay.nodes[self.current].san)?;
+        let suggested = review.best.split_whitespace().next().and_then(|san| parse_san(before, san)).filter(|&m| m != played);
+        Some((review.quality, move_destination(played), suggested))
+    }
+
+    /// Lays out and paints the board image as Copy Board Image previews and copies it: the current position on a
+    /// bookcloth cover, with the `parts` chosen. None without a board.
+    fn board_image(&self, ui: &mut egui::Ui, parts: [bool; 6]) -> Option<egui::Rect> {
+        const SIDE: f32 = 400.0;
+        let [coordinates, last_move, drawings, review, evaluation, caption] = parts;
+        let replay = self.replay.as_ref()?;
+        let node = &replay.nodes[self.current];
+        let pos = node.position.as_ref()?;
+        let saved_score = self.loaded.as_ref().and_then(|g| g.game.review.as_ref())
+            .and_then(|report| report.moves.iter().find(|m| m.node == self.current)).map(|m| m.score.as_str());
+        let evaluation = evaluation.then(|| evaluation_bar_value(pos, self.lines.first().map(|e| e.score.as_str()).or(saved_score))).flatten();
+        let caption = caption.then(|| {
+            let title = self.game_title().unwrap_or_default();
+            if self.current == 0 { title } else { format!("{title}  ·  {}", replay.label(self.current)) }
+        });
+        let cell = SIDE / 8.0;
+        let bind = if coordinates { 22.0 } else { 10.0 };
+        let left = if evaluation.is_some() { 28.0 + bind } else { 0.0 };
+        let top = if caption.is_some() { 28.0 } else { 0.0 };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(left + SIDE + 2.0 * bind, top + SIDE + 2.0 * bind), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        material(&painter, &self.bookcloth, rect, CLOTH, 150.0);
+        let origin = rect.min + Vec2::new(left + bind, top + bind);
+        painter.rect_stroke(egui::Rect::from_min_size(origin, Vec2::splat(SIDE)), 0, egui::Stroke::new(3.0_f32, CLOTH_SHADOW), egui::StrokeKind::Outside);
+        if let Some(text) = caption {
+            let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(egui::FontId::proportional(15.0), IVORY));
+            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 2.0 * bind);
+            let galley = painter.layout_job(job);
+            painter.galley(egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + (top + bind - galley.size().y) / 2.0), galley, IVORY);
+        }
+        if let Some((white_share, label)) = evaluation {
+            let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + bind, origin.y), Vec2::new(28.0, SIDE));
+            paint_evaluation(&painter, bar, white_share, white_share, label, self.flipped);
+            painter.rect_stroke(bar, 0, egui::Stroke::new(1.0_f32, CLOTH_SHADOW), egui::StrokeKind::Outside);
+        }
+        let center = |s: Square| {
+            let (file, rank) = (s.file() as usize, s.rank() as usize);
+            let (col, row) = if self.flipped { (7 - file, rank) } else { (file, 7 - rank) };
+            origin + Vec2::new((col as f32 + 0.5) * cell, (row as f32 + 0.5) * cell)
+        };
+        let previous = node.parent.and_then(|p| replay.nodes[p].position.as_ref()).filter(|_| last_move);
+        let coordinate = Color32::from_rgb(214, 202, 176);
+        for row in 0..8 { for col in 0..8 {
+            let file = if self.flipped { 7 - col } else { col };
+            let rank = if self.flipped { row } else { 7 - row };
+            let square = Square::new((rank * 8 + file) as u32);
+            let min = origin + Vec2::new(col as f32 * cell, row as f32 * cell);
+            let square_rect = egui::Rect::from_min_size(min, Vec2::splat(cell));
+            let changed = previous.is_some_and(|p| p.board().piece_at(square) != pos.board().piece_at(square));
+            let cloth_uv = egui::Rect::from_min_size(egui::pos2(col as f32 * 0.5, row as f32 * 0.5), Vec2::splat(0.5));
+            painter.image(self.bookcloth.id(), square_rect, cloth_uv, square_tint((row + col) % 2 == 0, changed));
+            if let Some(piece) = pos.board().piece_at(square) {
+                painter.image(self.piece_art.id(), square_rect, piece_uv(piece), Color32::WHITE);
+            }
+            if coordinates && col == 0 { painter.text(min - Vec2::new(bind / 2.0 + 1.5, -cell / 2.0), egui::Align2::CENTER_CENTER, (rank + 1).to_string(), egui::FontId::proportional(11.0), coordinate); }
+            if coordinates && row == 7 { painter.text(min + Vec2::new(cell / 2.0, cell + bind / 2.0 + 1.5), egui::Align2::CENTER_CENTER, ((b'a' + file as u8) as char).to_string(), egui::FontId::proportional(11.0), coordinate); }
+        }}
+        let verdict = self.verdict().filter(|_| review);
+        if let Some((quality, _, Some(m))) = verdict
+            && matches!(quality, engine::Quality::Inaccuracy | engine::Quality::Mistake | engine::Quality::Blunder)
+        {
+            let color = Color32::from_rgba_unmultiplied(CLOTH.r(), CLOTH.g(), CLOTH.b(), 190);
+            paint_arrow(&painter, center(m.from().unwrap_or(m.to())), center(move_destination(m)), color, cell * 0.32, cell * 0.11, cell * 0.2);
+        }
+        if drawings && let Some(list) = self.loaded.as_ref().and_then(|l| l.game.drawings.get(&self.current)) {
+            for &(from, to, brush) in list {
+                paint_drawing(&painter, center(Square::new(from.into())), center(Square::new(to.into())), brush, cell);
+            }
+        }
+        if let Some((quality, square, _)) = verdict {
+            let radius = cell * 0.13;
+            paint_badge(&painter, center(square) + Vec2::new(cell * 0.5 - radius * 0.9, -cell * 0.5 + radius * 0.9), radius, quality);
+        }
+        Some(rect)
+    }
+
+    /// File ▸ Copy Board Image…: a preview with what to include. Copy screenshots the preview, so the clipboard gets
+    /// exactly what it shows, at the screen's resolution.
+    fn board_image_dialog(&mut self, ctx: &egui::Context) {
+        let Some(capture) = self.board_image else { return };
+        if let Some(preview) = capture {
+            ctx.request_repaint();
+            let shot = ctx.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            }));
+            if let Some(image) = shot {
+                let ppp = ctx.pixels_per_point();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(image.width() as f32, image.height() as f32) / ppp);
+                ctx.copy_image(image.region(&preview.intersect(screen), Some(ppp)));
+                self.board_image = None;
+                self.status = ("Board image copied to the clipboard.".into(), Instant::now());
+                return;
+            }
+        }
+        let mut parts = self.image_parts;
+        let (mut copy, mut close, mut preview) = (false, false, None);
+        let modal = egui::Modal::new(egui::Id::new("board-image")).show(ctx, |ui| {
+            ui.heading("Copy board image");
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                preview = self.board_image(ui, parts);
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Include").strong());
+                    for (on, label) in parts.iter_mut().zip(IMAGE_PARTS) {
+                        ui.checkbox(on, label);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                copy = ui.add(egui::Button::new(RichText::new("Copy").color(Color32::WHITE)).fill(GREEN)).clicked();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if parts != self.image_parts {
+            self.image_parts = parts;
+            let hidden = parts.iter().enumerate().filter(|(_, on)| !**on).map(|(i, _)| 1 << i).sum();
+            NSUserDefaults::standardUserDefaults().setInteger_forKey(hidden, ns_string!("BoardImageHidden"));
+        }
+        if copy && let Some(rect) = preview {
+            self.board_image = Some(Some(rect));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        } else if close || modal.should_close() {
+            self.board_image = None;
+        }
+    }
+
     fn engine_settings(&mut self, ctx: &egui::Context) {
         if !self.engine_settings_open { return; }
         let mut close = false;
@@ -2511,6 +2668,8 @@ impl App {
                 w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(90, 120, 96));
                 w.noninteractive.fg_stroke.color = Color32::from_rgb(140, 160, 140);
                 ui.horizontal(|ui| {
+                    // The titlebar is transparent, with native traffic lights over the leading edge.
+                    ui.add_space((92.0 / ctx.zoom_factor() - 22.0).max(0.0));
                     ui.image((self.header_icon.id(), Vec2::splat(27.0)));
                     ui.label(RichText::new("ChessLib").size(17.0).color(IVORY));
                     if self.importing {
@@ -2534,7 +2693,8 @@ impl App {
                         ui.label(text);
                         ctx.request_repaint_after(remaining);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let drag_left = ui.available_rect_before_wrap().left();
+                    let drag_right = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.play.is_some() {
                             self.leave_play_button(ui, Some(GREEN));
                         } else {
@@ -2560,11 +2720,20 @@ impl App {
                             }
                         }
                         ui.add_space(8.0);
-                        if ui.checkbox(&mut self.sounds_enabled, RichText::new("Sounds").color(IVORY)).changed() {
+                        let sounds = ui.checkbox(&mut self.sounds_enabled, RichText::new("Sounds").color(IVORY));
+                        if sounds.changed() {
                             NSUserDefaults::standardUserDefaults()
                                 .setBool_forKey(!self.sounds_enabled, ns_string!("MuteBoardSounds"));
                         }
-                    });
+                        sounds.rect.left()
+                    }).inner;
+                    if drag_right > drag_left {
+                        let drag_rect = egui::Rect::from_x_y_ranges(drag_left..=drag_right, rect.top()..=ui.min_rect().bottom() + 7.0);
+                        let drag = ui.interact(drag_rect, ui.id().with("window-drag"), egui::Sense::click_and_drag());
+                        if drag.drag_started_by(egui::PointerButton::Primary) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                    }
                 });
             });
         if self.play.is_none() {
@@ -2787,7 +2956,7 @@ impl App {
             let desk = ui.max_rect().expand(24.0);
             material(ui.painter(), &cloth, desk, PAPER, 300.0);
             top_shadow(ui.painter(), desk, 10);
-            let title = self.loaded.as_ref().map(|loaded| if loaded.id < 0 { "Analysis board".into() } else if !loaded.game.tag("Title").is_empty() { loaded.game.tag("Title").to_owned() } else { format!("{} — {}",loaded.game.tag("White"),loaded.game.tag("Black")) });
+            let title = self.game_title();
             // The window is named after the open game, as its heading below.
             let window = title.clone().unwrap_or_else(|| "ChessLib".into());
             if ctx.input(|i| i.viewport().title.as_deref() != Some(window.as_str())) {
@@ -2914,16 +3083,8 @@ impl App {
             // A groove cut into the desk: lit lower edge outside, shadow inside the top.
             painter.rect_stroke(bar.expand(1.0), 4, egui::Stroke::new(1.0_f32, Color32::from_white_alpha(140)), egui::StrokeKind::Outside);
             if let Some((white_share, label)) = evaluation {
-                painter.rect_filled(bar, 0.0, Color32::from_rgb(44, 44, 40));
-                let white_height = bar.height() * ctx.animate_value_with_time(ui.id().with("evaluation-bar-fill"), white_share, 0.4);
-                let white_top = if self.flipped { bar.top() } else { bar.bottom() - white_height };
-                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(bar.left(), white_top), Vec2::new(bar.width(), white_height)), 0.0, IVORY);
-                let white_advantage = white_share >= 0.5;
-                let at_top = white_advantage == self.flipped;
-                let label_pos = egui::pos2(bar.center().x, if at_top { bar.top()+12.0 } else { bar.bottom()-12.0 });
-                let font_size = if label.len() > 5 { 9.0 } else { 11.0 };
-                painter.text(label_pos, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(font_size), if white_advantage { INK } else { Color32::WHITE });
-                painter.line_segment([egui::pos2(bar.left(),bar.center().y), egui::pos2(bar.right(),bar.center().y)], egui::Stroke::new(1.0_f32,Color32::from_rgb(150,150,145)));
+                let fill = ctx.animate_value_with_time(ui.id().with("evaluation-bar-fill"), white_share, 0.4);
+                paint_evaluation(painter, bar, white_share, fill, label, self.flipped);
             } else {
                 painter.rect_filled(bar, 0.0, Color32::from_rgb(232, 218, 194));
                 painter.text(bar.center(), egui::Align2::CENTER_CENTER, "—", egui::FontId::proportional(12.0), INK);
@@ -2988,13 +3149,7 @@ impl App {
                 let square_rect = egui::Rect::from_min_size(min,Vec2::splat(cell));
                 let changed = replay.nodes[self.current].parent.and_then(|id| replay.nodes[id].position.as_ref())
                     .is_some_and(|previous| previous.board().piece_at(square) != pos.board().piece_at(square));
-                let tint = match (self.selected_square == Some(square), changed, (row + col) % 2 == 0) {
-                    (true, _, _) => Color32::from_rgb(250, 213, 100),
-                    (_, true, true) => Color32::from_rgb(241, 239, 169),
-                    (_, true, false) => Color32::from_rgb(181, 193, 119),
-                    (_, false, true) => Color32::from_rgb(255, 250, 231),
-                    (_, false, false) => Color32::from_rgb(128, 157, 132),
-                };
+                let tint = if self.selected_square == Some(square) { Color32::from_rgb(250, 213, 100) } else { square_tint((row + col) % 2 == 0, changed) };
                 let cloth_uv = egui::Rect::from_min_size(
                     egui::pos2(col as f32 * 0.5, row as f32 * 0.5),
                     Vec2::splat(0.5),
@@ -3058,28 +3213,13 @@ impl App {
             }
             // Returns the arrow's tail and the base of its head, for placing a label between them.
             let arrow_between = |from: Square, to: Square, color: Color32, head: f32, width: f32| {
-                let (start, end) = (center(from), center(to));
-                let dir = (end - start).normalized();
-                let normal = dir.rot90();
-                let base = end - dir * head;
-                painter.line_segment([start + dir * cell * 0.2, base], egui::Stroke::new(width, color));
-                painter.add(egui::Shape::convex_polygon(vec![end, base + normal * head * 0.6, base - normal * head * 0.6], color, egui::Stroke::NONE));
-                (start, base)
+                paint_arrow(painter, center(from), center(to), color, head, width, cell * 0.2)
             };
             let arrow = |movement: Move, color: Color32, head: f32, width: f32| {
                 arrow_between(movement.from().unwrap_or(movement.to()), move_destination(movement), color, head, width)
             };
             // Game review verdict on the move just played; for a poor move, also the move the engine preferred.
-            let parse = |before: &shakmaty::Chess, san: &str| san.parse::<shakmaty::san::SanPlus>().ok()?.san.to_move(before).ok();
-            let verdict = self.loaded.as_ref()
-                .and_then(|l| l.game.review.as_ref())
-                .and_then(|r| r.moves.iter().find(|m| m.node == self.current))
-                .zip(replay.nodes[self.current].parent.and_then(|p| replay.nodes[p].position.as_ref()))
-                .and_then(|(review, before)| {
-                    let played = parse(before, &replay.nodes[self.current].san)?;
-                    let suggested = review.best.split_whitespace().next().and_then(|san| parse(before, san)).filter(|&m| m != played);
-                    Some((review.quality, move_destination(played), suggested))
-                });
+            let verdict = self.verdict();
             if let Some((quality, _, Some(suggested))) = verdict
                 && matches!(quality, engine::Quality::Inaccuracy | engine::Quality::Mistake | engine::Quality::Blunder)
             {
@@ -3090,7 +3230,7 @@ impl App {
             let children = &replay.nodes[self.current].children;
             if children.len() > 1 && self.play.is_none() && let Some(before) = &replay.nodes[self.current].position {
                 for (i, &child) in children.iter().enumerate().rev() {
-                    let Some(movement) = parse(before, &replay.nodes[child].san) else { continue };
+                    let Some(movement) = parse_san(before, &replay.nodes[child].san) else { continue };
                     let (alpha, head, width) = if i == 0 { (200, cell * 0.36, cell * 0.13) } else { (130, cell * 0.3, cell * 0.1) };
                     arrow(movement, Color32::from_rgba_unmultiplied(120, 80, 40, alpha), head, width);
                 }
@@ -3116,17 +3256,7 @@ impl App {
             let sketch = sketch.map(|(from, to): (Square, Square)| (u8::from(from), u8::from(to), brush));
             for &(from, to, brush) in saved.iter().chain(sketch.iter()) {
                 let (from, to) = (Square::new(from.into()), Square::new(to.into()));
-                let color = match brush {
-                    'R' => Color32::from_rgba_unmultiplied(136, 32, 32, 200),
-                    'B' => Color32::from_rgba_unmultiplied(0, 48, 136, 200),
-                    'Y' => Color32::from_rgba_unmultiplied(230, 143, 0, 200),
-                    _ => Color32::from_rgba_unmultiplied(21, 120, 27, 200),
-                };
-                if from == to {
-                    painter.circle_stroke(center(from), cell * 0.46, egui::Stroke::new(cell * 0.07, color));
-                } else {
-                    arrow_between(from, to, color, cell * 0.36, cell * 0.14);
-                }
+                paint_drawing(painter, center(from), center(to), brush, cell);
             }
             // When the board arrived at this move, so a brilliant or blunder badge animates each time you step onto it.
             let now = ctx.input(|i| i.time);
@@ -3138,7 +3268,7 @@ impl App {
                 seen.1
             });
             if let Some((quality, square, _)) = verdict {
-                let (color, symbol) = quality_style(quality);
+                let color = quality_style(quality).0;
                 let base = cell * 0.13;
                 let at = center(square) + Vec2::new(cell * 0.5 - base * 0.9, -cell * 0.5 + base * 0.9);
                 let mut radius = base;
@@ -3165,30 +3295,7 @@ impl App {
                         }
                     }
                 }
-                painter.circle_filled(at + Vec2::new(0.0, 1.5), radius, Color32::from_black_alpha(50));
-                painter.circle(at, radius, color, egui::Stroke::new(1.5_f32, IVORY));
-                // Star and tick are drawn as shapes so they sit exactly in the centre.
-                match quality {
-                    engine::Quality::Best => {
-                        let point = |i: usize, r: f32| {
-                            let angle = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
-                            at + Vec2::angled(angle) * r + Vec2::new(0.0, radius * 0.06)
-                        };
-                        let (outer, inner) = (radius * 0.62, radius * 0.25);
-                        // A concave star as a convex pentagon plus five point triangles.
-                        painter.add(egui::Shape::convex_polygon((0..5).map(|i| point(2 * i + 1, inner)).collect(), IVORY, egui::Stroke::NONE));
-                        for i in 0..5 {
-                            painter.add(egui::Shape::convex_polygon(vec![point((2 * i + 9) % 10, inner), point(2 * i, outer), point(2 * i + 1, inner)], IVORY, egui::Stroke::NONE));
-                        }
-                    }
-                    engine::Quality::Good => {
-                        let tick = [Vec2::new(-0.42, 0.02), Vec2::new(-0.12, 0.32), Vec2::new(0.42, -0.28)].map(|v| at + v * radius);
-                        painter.add(egui::Shape::line(tick.to_vec(), egui::Stroke::new(radius * 0.2, IVORY)));
-                    }
-                    _ => {
-                        painter.text(at, egui::Align2::CENTER_CENTER, symbol, egui::FontId::proportional(radius * 1.1), IVORY);
-                    }
-                }
+                paint_badge(painter, at, radius, quality);
             }
             if let Some(piece) = dragged && let Some(p) = ctx.pointer_interact_pos() {
                 draw_piece(piece, p);
@@ -3288,6 +3395,8 @@ impl eframe::App for App {
         {
             if tag == IMPORT {
                 self.choose_import(ctx);
+            } else if tag == COPY_IMAGE {
+                self.board_image = Some(None);
             } else {
                 self.export(tag == EXPORT_GAME);
             }
@@ -3585,6 +3694,7 @@ impl eframe::App for App {
             }
         }
         self.engine_settings(ctx);
+        self.board_image_dialog(ctx);
         if let Some((edit, mut name)) = self.folder_edit.take() {
             let (mut save, mut cancel) = (false, false);
             let modal = egui::Modal::new(egui::Id::new("folder")).show(ctx, |ui| {
@@ -4522,6 +4632,91 @@ fn quality_style(quality: engine::Quality) -> (Color32, &'static str) {
     }
 }
 
+/// A review verdict's round badge centred at `at`.
+fn paint_badge(painter: &egui::Painter, at: egui::Pos2, radius: f32, quality: engine::Quality) {
+    let (color, symbol) = quality_style(quality);
+    painter.circle_filled(at + Vec2::new(0.0, 1.5), radius, Color32::from_black_alpha(50));
+    painter.circle(at, radius, color, egui::Stroke::new(1.5_f32, IVORY));
+    // Star and tick are drawn as shapes so they sit exactly in the centre.
+    match quality {
+        engine::Quality::Best => {
+            let point = |i: usize, r: f32| {
+                let angle = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+                at + Vec2::angled(angle) * r + Vec2::new(0.0, radius * 0.06)
+            };
+            let (outer, inner) = (radius * 0.62, radius * 0.25);
+            // A concave star as a convex pentagon plus five point triangles.
+            painter.add(egui::Shape::convex_polygon((0..5).map(|i| point(2 * i + 1, inner)).collect(), IVORY, egui::Stroke::NONE));
+            for i in 0..5 {
+                painter.add(egui::Shape::convex_polygon(vec![point((2 * i + 9) % 10, inner), point(2 * i, outer), point(2 * i + 1, inner)], IVORY, egui::Stroke::NONE));
+            }
+        }
+        engine::Quality::Good => {
+            let tick = [Vec2::new(-0.42, 0.02), Vec2::new(-0.12, 0.32), Vec2::new(0.42, -0.28)].map(|v| at + v * radius);
+            painter.add(egui::Shape::line(tick.to_vec(), egui::Stroke::new(radius * 0.2, IVORY)));
+        }
+        _ => {
+            painter.text(at, egui::Align2::CENTER_CENTER, symbol, egui::FontId::proportional(radius * 1.1), IVORY);
+        }
+    }
+}
+
+/// A square's colour over the bookcloth: ivory or sage, yellowed where the last move changed it.
+fn square_tint(light: bool, changed: bool) -> Color32 {
+    match (changed, light) {
+        (true, true) => Color32::from_rgb(241, 239, 169),
+        (true, false) => Color32::from_rgb(181, 193, 119),
+        (false, true) => Color32::from_rgb(255, 250, 231),
+        (false, false) => Color32::from_rgb(128, 157, 132),
+    }
+}
+
+/// An arrow from `start` to `end`, its shaft beginning `inset` along; returns the tail and the base of its head.
+fn paint_arrow(painter: &egui::Painter, start: egui::Pos2, end: egui::Pos2, color: Color32, head: f32, width: f32, inset: f32) -> (egui::Pos2, egui::Pos2) {
+    let dir = (end - start).normalized();
+    let normal = dir.rot90();
+    let base = end - dir * head;
+    painter.line_segment([start + dir * inset, base], egui::Stroke::new(width, color));
+    painter.add(egui::Shape::convex_polygon(vec![end, base + normal * head * 0.6, base - normal * head * 0.6], color, egui::Stroke::NONE));
+    (start, base)
+}
+
+/// One of your drawings in Lichess's brush colours: a circle when it starts and ends on one square, else an arrow.
+fn paint_drawing(painter: &egui::Painter, from: egui::Pos2, to: egui::Pos2, brush: char, cell: f32) {
+    let color = match brush {
+        'R' => Color32::from_rgba_unmultiplied(136, 32, 32, 200),
+        'B' => Color32::from_rgba_unmultiplied(0, 48, 136, 200),
+        'Y' => Color32::from_rgba_unmultiplied(230, 143, 0, 200),
+        _ => Color32::from_rgba_unmultiplied(21, 120, 27, 200),
+    };
+    if from == to {
+        painter.circle_stroke(from, cell * 0.46, egui::Stroke::new(cell * 0.07, color));
+    } else {
+        paint_arrow(painter, from, to, color, cell * 0.36, cell * 0.14, cell * 0.2);
+    }
+}
+
+/// The evaluation bar's inside: White's share `fill` in ivory from White's edge, labelled at the leading side's end.
+fn paint_evaluation(painter: &egui::Painter, bar: egui::Rect, white_share: f32, fill: f32, label: String, flipped: bool) {
+    painter.rect_filled(bar, 0.0, Color32::from_rgb(44, 44, 40));
+    let white_height = bar.height() * fill;
+    let white_top = if flipped { bar.top() } else { bar.bottom() - white_height };
+    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(bar.left(), white_top), Vec2::new(bar.width(), white_height)), 0.0, IVORY);
+    let white_advantage = white_share >= 0.5;
+    let at_top = white_advantage == flipped;
+    let label_pos = egui::pos2(bar.center().x, if at_top { bar.top() + 12.0 } else { bar.bottom() - 12.0 });
+    let font_size = if label.len() > 5 { 9.0 } else { 11.0 };
+    painter.text(label_pos, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(font_size), if white_advantage { INK } else { Color32::WHITE });
+    painter.line_segment([egui::pos2(bar.left(), bar.center().y), egui::pos2(bar.right(), bar.center().y)], egui::Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 145)));
+}
+
+fn parse_san(before: &shakmaty::Chess, san: &str) -> Option<Move> {
+    san.parse::<shakmaty::san::SanPlus>().ok()?.san.to_move(before).ok()
+}
+
+/// What Copy Board Image can include, in the order of `App::image_parts`.
+const IMAGE_PARTS: [&str; 6] = ["Coordinates", "Last move", "Arrows and circles", "Review mark", "Evaluation bar", "Players and move"];
+
 /// A move mark's symbol, colour and name, for NAGs 1–6; the colours follow `quality_style`.
 /// The move list: the game's moves as a two-column scoresheet, broken wherever side lines or comments branch off.
 /// Side lines follow as indented blocks of clickable moves, nested lines indented again.
@@ -5224,6 +5419,41 @@ mod tests {
         let (white, black) = (position("100.0%"), position("84.5%"));
         assert_eq!(white.y, black.y);
         assert!(white.x < black.x && white.y < position("Move quality").y);
+    }
+
+    #[test]
+    fn board_image_sizes_to_its_parts_and_copies_the_preview() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. e4 e5 2. Nf3 *".as_bytes()).read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap();
+        app.show_scratch(game, None);
+        app.current = 3;
+        assert!(app.file_item_enabled(&ctx, COPY_IMAGE));
+        let mut sizes = vec![];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for parts in [[true; 6], [false; 6]] {
+                    sizes.push(app.board_image(ui, parts).unwrap().size());
+                }
+            });
+        });
+        // No evaluation yet, so no bar; the caption adds a band on top, coordinates a wider binding.
+        assert_eq!(sizes, [Vec2::new(444.0, 472.0), Vec2::new(420.0, 420.0)]);
+
+        // The screenshot that Copy asked for comes back: the preview's rect is cut out and copied.
+        app.board_image = Some(Some(egui::Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(30.0, 40.0))));
+        let image = Arc::new(egui::ColorImage::filled([200, 200], Color32::RED));
+        let event = egui::Event::Screenshot { viewport_id: egui::ViewportId::ROOT, user_data: Default::default(), image };
+        let output = ctx.run(egui::RawInput { events: vec![event], ..Default::default() }, |ctx| app.board_image_dialog(ctx));
+        let copied = output.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyImage(image) => Some(image.size),
+            _ => None,
+        });
+        assert_eq!(copied, Some([30, 40]));
+        assert!(app.board_image.is_none());
     }
 
     #[test]
