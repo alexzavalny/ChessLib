@@ -325,6 +325,12 @@ struct PracticeSetup {
     erase: bool,
 }
 
+/// The keys that follow the board's numbered branch arrows.
+const BRANCH_KEYS: [egui::Key; 9] = [
+    egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5,
+    egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
+];
+
 /// The library's file name inside its folder.
 pub const LIBRARY_FILE: &str = "library.sqlite3";
 
@@ -736,6 +742,10 @@ pub struct App {
     /// Engine lines for the current position, sorted by MultiPV rank.
     lines: Vec<engine::Evaluation>,
     engine_lines: usize,
+    /// Continuous analysis stops at this depth; 0 searches until stopped.
+    engine_max_depth: u32,
+    /// The analysis of this position finished (at the max depth, say), so continuous analysis waits for the position to change.
+    analysis_done: bool,
     engine_settings_open: bool,
     /// Height of the move list, set by dragging the rule below it.
     moves_height: f32,
@@ -904,6 +914,8 @@ impl App {
                 n if n < 1 => 3,
                 n => (n as usize).min(5),
             },
+            engine_max_depth: NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("EngineMaxDepth")).clamp(0, 99) as u32,
+            analysis_done: false,
             full_move_tree: false,
             moves_height: match NSUserDefaults::standardUserDefaults().doubleForKey(ns_string!("MovesHeight")) {
                 h if h < 80.0 => 0.0,
@@ -2111,6 +2123,21 @@ impl App {
         }
     }
 
+    /// 1…9 go on with the move of the board's branch arrow with that number.
+    fn follow_branch_key(&mut self, ctx: &egui::Context) {
+        let Some(replay) = &self.replay else { return };
+        let children = &replay.nodes[self.current].children;
+        if self.play.is_some() || children.len() < 2 {
+            return;
+        }
+        let pressed = BRANCH_KEYS.iter().position(|&key| ctx.input(|i| i.modifiers.is_none() && i.key_pressed(key)));
+        if let Some(&child) = pressed.and_then(|n| children.get(n))
+            && replay.nodes[child].position.is_some()
+        {
+            self.current = child;
+        }
+    }
+
     fn practising(&self) -> bool {
         self.play.as_ref().is_some_and(|p| p.practice.is_some())
     }
@@ -2370,7 +2397,7 @@ impl App {
             && self.analysis.is_none()
             && self.analysis_error.is_none()
         {
-            self.analysis = Some(engine::start(path.clone(), position.clone(), true, 1, ctx.clone()));
+            self.analysis = Some(engine::start(path.clone(), position.clone(), engine::Go::Infinite, 1, ctx.clone()));
         }
         if let Some(outcome) = over {
             ui.label(RichText::new(match outcome.winner() {
@@ -2439,6 +2466,7 @@ impl App {
             self.analysis = None;
             self.lines.clear();
             self.analysis_error = None;
+            self.analysis_done = false;
             self.analysis_position = key;
         }
     }
@@ -2460,6 +2488,7 @@ impl App {
         }
         if let Some(result) = finished {
             self.analysis = None;
+            self.analysis_done = true;
             if let Err(e) = result {
                 self.analysis_error = Some(e.to_string());
                 self.continuous = false;
@@ -2513,6 +2542,7 @@ impl App {
         if self.continuous
             && !self.loading
             && self.analysis.is_none()
+            && !self.analysis_done
             && self.review_job.is_none()
             && let (Some(path), Some(position)) = (&self.engine_path, position)
             && !position.outcome().is_known()
@@ -2520,7 +2550,7 @@ impl App {
             self.analysis = Some(engine::start(
                 path.clone(),
                 position,
-                true,
+                if self.engine_max_depth > 0 { engine::Go::Depth(self.engine_max_depth) } else { engine::Go::Infinite },
                 self.engine_lines,
                 ctx.clone(),
             ));
@@ -2583,6 +2613,7 @@ impl App {
                 self.analysis = None;
                 self.lines.clear();
                 self.analysis_error = None;
+                self.analysis_done = false;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if keyed(
@@ -2598,7 +2629,7 @@ impl App {
                     self.analysis = Some(engine::start(
                         self.engine_path.clone().unwrap(),
                         position.clone().unwrap(),
-                        false,
+                        engine::Go::Time(3000),
                         self.engine_lines,
                         ctx.clone(),
                     ));
@@ -2608,7 +2639,8 @@ impl App {
         if !self.lines.is_empty() || self.analysis.is_some() {
             ui.horizontal(|ui| {
                 if let Some(line) = self.lines.first() {
-                    ui.small(format!("Depth {}", line.depth));
+                    let max = self.continuous && self.analysis_done && self.engine_max_depth > 0;
+                    ui.small(format!("Depth {}{}", line.depth, if max { " · max reached" } else { "" }));
                 }
                 if let Some(best) = self.lines.first().and_then(|e| e.best)
                     && ui
@@ -2883,6 +2915,7 @@ impl App {
         NSUserDefaults::standardUserDefaults().setInteger_forKey(self.engine_lines as _, ns_string!("EngineLines"));
         self.analysis = None;
         self.lines.clear();
+        self.analysis_done = false;
     }
 
     fn engine_settings(&mut self, ctx: &egui::Context) {
@@ -2907,6 +2940,20 @@ impl App {
                     self.apply_engine_line_count();
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Max depth");
+                let changed = ui
+                    .add(egui::DragValue::new(&mut self.engine_max_depth).range(0..=99).speed(0.2)
+                        .custom_formatter(|n, _| if n == 0.0 { "Unlimited".into() } else { format!("{n}") }))
+                    .on_hover_text("Continuous analysis stops at this depth until the position changes; 0 is unlimited")
+                    .changed();
+                if changed {
+                    NSUserDefaults::standardUserDefaults().setInteger_forKey(self.engine_max_depth as _, ns_string!("EngineMaxDepth"));
+                    self.analysis = None;
+                    self.lines.clear();
+                    self.analysis_done = false;
+                }
+            });
             section(ui, "Engine settings", "");
             if let Some(path) = &self.engine_path {
                 ui.small(path.display().to_string());
@@ -2920,6 +2967,7 @@ impl App {
                 self.review_job = None;
                 self.lines.clear();
                 self.analysis_error = None;
+                self.analysis_done = false;
                 self.review_error = None;
                 self.engine_path = Some(path);
             }
@@ -3634,10 +3682,21 @@ impl App {
             // Where the line branches, an arrow for each next move: the continuation bolder, alternatives fainter.
             let children = &replay.nodes[self.current].children;
             if children.len() > 1 && self.play.is_none() && let Some(before) = &replay.nodes[self.current].position {
+                let mut numbers = vec![];
                 for (i, &child) in children.iter().enumerate().rev() {
                     let Some(movement) = parse_san(before, &replay.nodes[child].san) else { continue };
                     let (alpha, head, width) = if i == 0 { (200, cell * 0.36, cell * 0.13) } else { (130, cell * 0.3, cell * 0.1) };
-                    arrow(movement, Color32::from_rgba_unmultiplied(120, 80, 40, alpha), head, width);
+                    let (start, base) = arrow(movement, Color32::from_rgba_unmultiplied(120, 80, 40, alpha), head, width);
+                    if i < BRANCH_KEYS.len() {
+                        numbers.push((i + 1, start, base));
+                    }
+                }
+                // Each arrow's number just behind its head: that key follows it. After all the arrows, so none is covered.
+                let radius = cell * 0.15;
+                for (number, start, base) in numbers {
+                    let at = base - (base - start).normalized() * radius;
+                    painter.circle(at, radius, Color32::from_rgb(120, 80, 40), egui::Stroke::new(1.5_f32, Color32::from_rgb(251, 246, 239)));
+                    painter.text(at, egui::Align2::CENTER_CENTER, number.to_string(), desk_bold((cell * 0.2).clamp(10.0, 15.0)), Color32::WHITE);
                 }
             }
             // Move practice: the student's next move, when it is new to them.
@@ -3904,11 +3963,13 @@ impl eframe::App for App {
             if plain(egui::Key::P) && self.play.is_none() && self.play_setup.is_none() && (self.engine_path.is_some() || self.lc0.is_some()) {
                 self.play_setup = Some(NEW_PLAY);
             }
+            self.follow_branch_key(ctx);
             if plain(egui::Key::L) && self.engine_path.is_some() {
                 self.continuous = !self.continuous;
                 self.analysis = None;
                 self.lines.clear();
                 self.analysis_error = None;
+                self.analysis_done = false;
             }
             // Space plays the engine's top move, like "Play best", while analysis runs outside play/training.
             if plain(egui::Key::Space)
@@ -4613,7 +4674,9 @@ fn continuations(ui: &mut egui::Ui, replay: &Replay, current: usize) -> Option<u
             if i == 0 {
                 button = button.fill(LIBRARY_SELECTION).stroke(egui::Stroke::new(1.0_f32, GREEN));
             }
-            if ui.add_enabled(node.position.is_some(), button).clicked() {
+            let response = ui.add_enabled(node.position.is_some(), button);
+            let response = if i < BRANCH_KEYS.len() { response.on_hover_text(format!("Key {}", i + 1)) } else { response };
+            if response.clicked() {
                 next = Some(id);
             }
         }
@@ -6310,6 +6373,59 @@ mod tests {
         play(&mut app, "Nf3");
         let labels = notes(&mut app);
         assert!(!labels.iter().any(|label| label == "Black matches White."));
+    }
+
+    #[test]
+    fn branch_arrows_are_numbered_and_their_keys_follow_them() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. e4 (1. d4) (1. c4) e5 *".as_bytes())
+            .read_game(&mut crate::pgn::Parser)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        app.show_scratch(game, None);
+        app.current = 0;
+        let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1080.0, 720.0)));
+        let output = ctx.run(egui::RawInput { screen_rect: screen, ..Default::default() }, |ctx| app.board(ctx, false));
+        let mut numbers: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.sections[0].format.color == Color32::WHITE => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        numbers.sort();
+        assert_eq!(numbers, ["1", "2", "3"]);
+
+        let press = |app: &mut App, modifiers| {
+            let key = egui::Event::Key { key: egui::Key::Num3, physical_key: None, pressed: true, repeat: false, modifiers };
+            ctx.run(egui::RawInput { events: vec![key], modifiers, ..Default::default() }, |ctx| app.follow_branch_key(ctx));
+        };
+        press(&mut app, egui::Modifiers::COMMAND);
+        assert_eq!(app.current, 0, "⌘3 is a panel's shortcut, not a branch");
+        press(&mut app, egui::Modifiers::NONE);
+        let c4 = app.replay.as_ref().unwrap().nodes[0].children[2];
+        assert_eq!(app.current, c4);
+        press(&mut app, egui::Modifiers::NONE);
+        assert_eq!(app.current, c4, "no branch after 1.c4");
+    }
+
+    #[test]
+    fn continuous_analysis_waits_after_its_search_finishes_until_the_position_changes() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        app.engine_path = Some("/nonexistent/stockfish".into());
+        (app.continuous, app.analysis_done) = (true, true);
+        app.start_continuous_analysis(&ctx, Some(shakmaty::Chess::default()));
+        assert!(app.analysis.is_none(), "max depth reached here: no new search");
+        app.analysis_position = Some((1, 1));
+        app.position_changed();
+        app.start_continuous_analysis(&ctx, Some(shakmaty::Chess::default()));
+        assert!(app.analysis.is_some(), "a new position searches again");
     }
 
     #[test]

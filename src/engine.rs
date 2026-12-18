@@ -33,6 +33,14 @@ pub enum Event {
     Moved(Result<Move>),
 }
 
+/// How long a search runs: for a time in milliseconds, to a depth, or until stopped.
+#[derive(Clone, Copy)]
+pub enum Go {
+    Time(u64),
+    Depth(u32),
+    Infinite,
+}
+
 pub struct Job {
     pub receive: mpsc::Receiver<Event>,
     cancel: Arc<AtomicBool>,
@@ -98,7 +106,7 @@ fn maia_weights(rating: u16) -> Result<PathBuf> {
 pub fn start(
     path: PathBuf,
     position: Chess,
-    continuous: bool,
+    go: Go,
     lines: usize,
     ctx: eframe::egui::Context,
 ) -> Job {
@@ -109,7 +117,7 @@ pub fn start(
             engine.analyze(
                 &position,
                 &position_command(&position, &[]),
-                if continuous { None } else { Some(3000) },
+                go,
                 cancel,
                 |e| emit(Event::Update(e)),
             )?;
@@ -141,7 +149,7 @@ pub fn start_move(path: PathBuf, position: Chess, level: u8, maia: Option<u16>, 
             }
             writeln!(engine.input, "setoption name Skill Level value {}", level.min(20))?;
             // shortcut: sends only the FEN, so Stockfish cannot see repetitions; send the move list if draws by repetition matter.
-            let evaluation = engine.analyze(&position, &position_command(&position, &[]), Some(800), cancel, |_| {})?;
+            let evaluation = engine.analyze(&position, &position_command(&position, &[]), Go::Time(800), cancel, |_| {})?;
             evaluation.best.context("Stockfish found no move")
         })();
         emit(Event::Moved(result));
@@ -236,7 +244,7 @@ impl Engine {
         &mut self,
         position: &Chess,
         command: &str,
-        milliseconds: Option<u64>,
+        go: Go,
         cancel: &AtomicBool,
         mut update: impl FnMut(Evaluation),
     ) -> Result<Evaluation> {
@@ -260,14 +268,16 @@ impl Engine {
             });
         }
         writeln!(self.input, "{command}")?;
-        if let Some(ms) = milliseconds {
-            writeln!(self.input, "go movetime {ms}")?;
-        } else {
-            writeln!(self.input, "go infinite")?;
+        match go {
+            Go::Time(ms) => writeln!(self.input, "go movetime {ms}")?,
+            Go::Depth(depth) => writeln!(self.input, "go depth {depth}")?,
+            Go::Infinite => writeln!(self.input, "go infinite")?,
         }
         self.input.flush()?;
-        let deadline = milliseconds
-            .map(|ms| Instant::now() + Duration::from_millis(ms) + Duration::from_secs(10));
+        let deadline = match go {
+            Go::Time(ms) => Some(Instant::now() + Duration::from_millis(ms) + Duration::from_secs(10)),
+            Go::Depth(_) | Go::Infinite => None,
+        };
         let mut latest = None;
         loop {
             let line = read_line(&self.receive, deadline, cancel)?;
@@ -508,7 +518,7 @@ fn review(
     let mut before = engine.analyze(
         initial,
         &position_command(initial, &played),
-        Some(500),
+        Go::Time(500),
         cancel,
         |_| {},
     )?;
@@ -532,7 +542,7 @@ fn review(
         let after = engine.analyze(
             position,
             &position_command(initial, &played),
-            Some(500),
+            Go::Time(500),
             cancel,
             |_| {},
         )?;
@@ -649,7 +659,7 @@ mod tests {
         Engine::new(path, cancel)?.analyze(
             &position,
             &position_command(&position, &[]),
-            Some(3000),
+            Go::Time(3000),
             cancel,
             update,
         )?;
@@ -839,7 +849,7 @@ mod tests {
         let result = engine.analyze(
             &position,
             &position_command(&position, &[]),
-            None,
+            Go::Infinite,
             &cancel,
             |_| {
                 if now.elapsed() > Duration::from_millis(3200) {
@@ -849,7 +859,11 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(now.elapsed() >= Duration::from_millis(3200));
-        let game = pgn_reader::Reader::new("1. f3 e5 2. g4 Qh4# 0-1".as_bytes())
+        // A max depth ends the search on its own, at that depth.
+        let cancel = AtomicBool::new(false);
+        let deep = Engine::new(path.clone(), &cancel).unwrap().analyze(&position, &position_command(&position, &[]), Go::Depth(8), &cancel, |_| {}).unwrap();
+        assert_eq!(deep.depth, 8);
+        let game =pgn_reader::Reader::new("1. f3 e5 2. g4 Qh4# 0-1".as_bytes())
             .read_game(&mut crate::pgn::Parser)
             .unwrap()
             .unwrap()
@@ -889,7 +903,7 @@ mod tests {
         writeln!(weak.input, "setoption name Skill Level value 0").unwrap();
         let position = Chess::default();
         let reply = weak
-            .analyze(&position, &position_command(&position, &[]), Some(300), &AtomicBool::new(false), |_| {})
+            .analyze(&position, &position_command(&position, &[]), Go::Time(300), &AtomicBool::new(false), |_| {})
             .unwrap();
         assert!(position.is_legal(reply.best.unwrap()));
         let cancel = AtomicBool::new(false);
