@@ -116,9 +116,16 @@ pub fn pick(lines: &[Vec<usize>], cards: &[Option<Key>], record: &HashMap<Key, C
         .unwrap_or(0)
 }
 
+/// A line out of `todo` picked by `roll` (any number, such as a random one); `last` is skipped while
+/// another is left.
+pub fn random(todo: &[usize], last: Option<usize>, roll: u64) -> usize {
+    let pool: Vec<usize> = todo.iter().copied().filter(|&i| Some(i) != last || todo.len() == 1).collect();
+    pool.get(roll as usize % pool.len().max(1)).copied().unwrap_or(0)
+}
+
 /// Where on `line` the board goes back to from book node `from`: the point where they part, or
 /// earlier when a due move of the line comes before it. A line with nothing left for the student
-/// past the parting point (the same line again) starts over.
+/// past the parting point (the same line again) goes back to its first due move, or starts over.
 pub fn start(book: &Replay, line: &[usize], from: usize, cards: &[Option<Key>], record: &HashMap<Key, Card>, now: i64) -> usize {
     let mut ancestors = HashSet::from([from]);
     let mut node = from;
@@ -128,8 +135,10 @@ pub fn start(book: &Replay, line: &[usize], from: usize, cards: &[Option<Key>], 
     }
     let branch = line.iter().rposition(|n| ancestors.contains(n)).unwrap_or(0);
     let last_move = line.iter().rposition(|&n| cards[n].is_some()).unwrap_or(1) - 1;
-    let branch = if branch > last_move { 0 } else { branch };
     let first_due = line.iter().position(|&n| cards[n].as_ref().is_some_and(|k| card(record, k).due <= now));
+    if branch > last_move {
+        return first_due.map_or(0, |i| i - 1);
+    }
     first_due.map_or(branch, |i| branch.min(i - 1))
 }
 
@@ -200,6 +209,13 @@ mod tests {
         assert_eq!(start(&book, &lines[2], lines[1][3], &cards, &record, 20), 1);
         // Everything known: the same line again starts over rather than ending at once.
         assert_eq!(start(&book, &lines[0], lines[0][3], &cards, &record, 20), 0);
+        // The Sicilian again after its end: back to just before the missed 2.Nf3, not to the start.
+        assert_eq!(start(&book, &lines[2], lines[2][5], &cards, &record, 20), 2);
+
+        // Random picks skip the line just played while another is left.
+        assert!((0..6).all(|roll| random(&all, Some(1), roll) != 1));
+        assert_eq!((0..3).map(|roll| random(&all, None, roll)).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(random(&[1], Some(1), 7), 1, "the only line left goes again");
 
         // 2.Bc4 missed twice, then learned: not due, yet first when practising the most missed.
         let bc4 = record.entry(cards[lines[1][3]].clone().unwrap()).or_default();

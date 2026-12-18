@@ -49,21 +49,50 @@ pub fn discover() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CHESSLIB_STOCKFISH") {
         return Some(path.into());
     }
-    [
-        "/opt/homebrew/bin/stockfish",
-        "/usr/local/bin/stockfish",
-        "/usr/bin/stockfish",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
-    .or_else(|| {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|p| p.join("stockfish"))
-                .find(|p| p.is_file())
+    find("stockfish")
+}
+
+/// lc0 (Leela Chess Zero), which runs Maia's networks.
+pub fn lc0() -> Option<PathBuf> {
+    find("lc0")
+}
+
+fn find(name: &str) -> Option<PathBuf> {
+    ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+        .into_iter()
+        .map(|dir| PathBuf::from(dir).join(name))
+        .find(|p| p.is_file())
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|p| p.join(name))
+                    .find(|p| p.is_file())
+            })
         })
-    })
+}
+
+/// Maia's network for a rating from 1100 to 1900 in steps of 100, written once to a temporary file for lc0 to load.
+fn maia_weights(rating: u16) -> Result<PathBuf> {
+    let bytes: &[u8] = match rating {
+        1100 => include_bytes!("../assets/maia/maia-1100.pb.gz"),
+        1200 => include_bytes!("../assets/maia/maia-1200.pb.gz"),
+        1300 => include_bytes!("../assets/maia/maia-1300.pb.gz"),
+        1400 => include_bytes!("../assets/maia/maia-1400.pb.gz"),
+        1500 => include_bytes!("../assets/maia/maia-1500.pb.gz"),
+        1600 => include_bytes!("../assets/maia/maia-1600.pb.gz"),
+        1700 => include_bytes!("../assets/maia/maia-1700.pb.gz"),
+        1800 => include_bytes!("../assets/maia/maia-1800.pb.gz"),
+        1900 => include_bytes!("../assets/maia/maia-1900.pb.gz"),
+        _ => bail!("There is no Maia for rating {rating}"),
+    };
+    let path = std::env::temp_dir().join(format!("chesslib-maia-{rating}.pb.gz"));
+    if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
+        // Renamed into place so a half-written file is never loaded.
+        let partial = path.with_extension("partial");
+        std::fs::write(&partial, bytes)?;
+        std::fs::rename(&partial, &path)?;
+    }
+    Ok(path)
 }
 
 pub fn start(
@@ -91,10 +120,25 @@ pub fn start(
 }
 
 /// Stockfish picks a reply, weakened by UCI `Skill Level` (0–20).
-pub fn start_move(path: PathBuf, position: Chess, level: u8, ctx: eframe::egui::Context) -> Job {
+/// With `maia`, `path` is lc0 and it plays the move Maia expects from a player of that rating.
+pub fn start_move(path: PathBuf, position: Chess, level: u8, maia: Option<u16>, ctx: eframe::egui::Context) -> Job {
     spawn(ctx, move |cancel, emit| {
         let result = (|| {
             let mut engine = Engine::new(path, cancel)?;
+            if let Some(rating) = maia {
+                // One node is Maia's network alone: searching makes it stronger and less human.
+                let weights = maia_weights(rating)?;
+                writeln!(engine.input, "setoption name WeightsFile value {}", weights.display())?;
+                writeln!(engine.input, "{}\ngo nodes 1", position_command(&position, &[]))?;
+                engine.input.flush()?;
+                // Long enough for lc0 to compile its Metal shaders on the first run.
+                let deadline = Some(Instant::now() + Duration::from_secs(30));
+                loop {
+                    if let Some(rest) = read_line(&engine.receive, deadline, cancel)?.strip_prefix("bestmove ") {
+                        return best_move(rest, &position).context("Maia found no move");
+                    }
+                }
+            }
             writeln!(engine.input, "setoption name Skill Level value {}", level.min(20))?;
             // shortcut: sends only the FEN, so Stockfish cannot see repetitions; send the move list if draws by repetition matter.
             let evaluation = engine.analyze(&position, &position_command(&position, &[]), Some(800), cancel, |_| {})?;
@@ -236,17 +280,18 @@ impl Engine {
             if let Some(rest) = line.strip_prefix("bestmove ") {
                 let mut latest = latest.context("Stockfish returned no usable evaluation")?;
                 // With a Skill Level set, bestmove can differ from the top line's first move.
-                if let Some(movement) = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|uci| uci.parse::<UciMove>().ok()?.to_move(position).ok())
-                {
+                if let Some(movement) = best_move(rest, position) {
                     latest.best = Some(movement);
                 }
                 return Ok(latest);
             }
         }
     }
+}
+
+/// The move in what follows "bestmove ".
+fn best_move(rest: &str, position: &Chess) -> Option<Move> {
+    rest.split_whitespace().next().and_then(|uci| uci.parse::<UciMove>().ok()?.to_move(position).ok())
 }
 
 fn position_command(initial: &Chess, moves: &[Move]) -> String {
@@ -317,6 +362,9 @@ impl Report {
     }
 }
 
+/// Winning chances, in percentage points, a move must lose to count as a mistake.
+pub const MISTAKE: f64 = 10.0;
+
 fn classify(
     before: &Evaluation,
     after: &Evaluation,
@@ -335,7 +383,7 @@ fn classify(
     };
     let quality = if loss >= 20.0 {
         Quality::Blunder
-    } else if loss >= 10.0 {
+    } else if loss >= MISTAKE {
         Quality::Mistake
     } else if loss >= 5.0 {
         Quality::Inaccuracy
@@ -358,6 +406,15 @@ fn value(role: Role) -> i32 {
         Role::Queen => 9,
         Role::King => 0,
     }
+}
+
+/// Material on the board in pawn units, positive when `side` has the advantage.
+pub(crate) fn material_balance(position: &Chess, side: Color) -> i32 {
+    position
+        .board()
+        .iter()
+        .map(|(_, piece)| value(piece.role) * if piece.color == side { 1 } else { -1 })
+        .sum()
 }
 
 /// What the side to move could win with one capture on each of `squares`, summed: the victim's value, less the
@@ -383,8 +440,8 @@ fn sacrifice(before: &Chess, after: &Chess) -> i32 {
     let Ok(threats) = before.clone().swap_turn() else { return 0 };
     let us = before.turn();
     let (was, is) = (before.board().by_color(us), after.board().by_color(us));
-    let balance = |p: &Chess| p.board().iter().map(|(_, piece)| value(piece.role) * if piece.color == us { 1 } else { -1 }).sum::<i32>();
-    hanging(after, is & !was) - hanging(&threats, was & !is) - (balance(after) - balance(before))
+    hanging(after, is & !was) - hanging(&threats, was & !is)
+        - (material_balance(after, us) - material_balance(before, us))
 }
 
 /// White's winning chances in percent for an evaluation in centipawns from White's side.
@@ -749,6 +806,26 @@ mod tests {
         assert_eq!(given("4k3/8/3p4/1p6/N7/8/8/4K3 w - - 0 1", "a4c5"), 0);
         // The Queen's Gambit offers only a pawn.
         assert_eq!(given("rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2", "c2c4"), 1);
+    }
+
+    #[test]
+    #[ignore = "requires an installed lc0 executable"]
+    fn installed_lc0_plays_maia() {
+        let mut moves = vec![];
+        for (fen, rating) in [
+            ("rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2", 1500),
+            ("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", 1100),
+        ] {
+            let position: Chess = fen.parse::<Fen>().unwrap().into_position(shakmaty::CastlingMode::Standard).unwrap();
+            let job = start_move(lc0().expect("lc0 not found"), position, 0, Some(rating), eframe::egui::Context::default());
+            match job.receive.recv_timeout(Duration::from_secs(40)).unwrap() {
+                Event::Moved(movement) => moves.push(movement.unwrap().to_uci(shakmaty::CastlingMode::Standard).to_string()),
+                _ => panic!("expected a move"),
+            }
+        }
+        // What lc0 played with these nets from the command line.
+        assert_eq!(moves, ["g1f3", "f1c4"]);
+        assert!(maia_weights(1000).is_err());
     }
 
     #[test]

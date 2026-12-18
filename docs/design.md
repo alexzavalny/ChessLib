@@ -2,6 +2,8 @@
 
 Use the [ChessLib icon](../macos/AppIcon.png) as the visual reference for the redesign. Its main materials are forest-green bookcloth, warm ivory paper, and a small burnt-orange ribbon. Carry the fine grain and shallow relief into surfaces that benefit from texture, while keeping the interface quiet enough for reading moves and notes.
 
+Use the [rulebook](../rulebook.md) when drawing or sizing chess pieces.
+
 ## Icon palette
 
 These are exact sRGB samples from the original 1254 × 1254 PNG. Coordinates are zero-based from the top left. The hex and RGB values are the source color channels before alpha compositing. Each swatch represents one spot in a textured, lit surface.

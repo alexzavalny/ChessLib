@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1536" height="512" viewBox="0 0 600 200">
+  <defs>
+    <linearGradient id="porcelain" x1="0" x2="0.9" y1="0" y2="0.8">
+      <stop stop-color="#fffefa"/>
+      <stop offset=".65" stop-color="#f8f6f1"/>
+      <stop offset="1" stop-color="#dcd8d0"/>
+    </linearGradient>
+    <linearGradient id="onyx" x1="0" x2="0.9" y1="0" y2="0.8">
+      <stop stop-color="#4c4a4b"/>
+      <stop offset=".70" stop-color="#29282b"/>
+      <stop offset="1" stop-color="#1b1a1d"/>
+    </linearGradient>
+    <g id="king">
+      <path d="M50 10V32M41 19H59" fill="none" stroke-width="4.3"/>
+      <path d="M27 67C25 59 14 54 14 43C14 32 26 27 36 32Q41 35 43 40L42 34Q50 23 58 34L57 40Q59 35 64 32C74 27 86 32 86 43C86 54 75 59 73 67Q71 74 78 83Q79 87 74 87H26Q21 87 22 83Q29 74 27 67Z"/>
+      <path d="M50 58Q50 46 43 40M50 58Q50 46 57 40M24 61Q50 54 76 61M29 73Q50 68 71 73M25 81Q50 77 75 81" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="queen">
+      <path d="M20 31Q25 37 37 43L50 22L63 43Q75 37 80 31L72 58Q66 72 77 83Q79 87 74 87H26Q21 87 23 83Q34 72 28 58Z"/>
+      <circle cx="19" cy="27" r="5.6"/>
+      <circle cx="50" cy="19" r="6.1"/>
+      <circle cx="81" cy="27" r="5.6"/>
+      <path d="M29 57Q50 49 71 57M32 68Q50 63 68 68M26 81Q50 75 74 81" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="bishop">
+      <path d="M50 21Q59 30 63 34L51 44Q51 46 53 48Q55 50 57 49L69 41Q80 57 61 66Q62 75 72 82Q76 87 70 87H30Q24 87 28 82Q38 75 39 66C21 58 28 42 39 33Q45 27 50 21Z"/>
+      <circle cx="50" cy="20" r="4.6"/>
+      <path d="M39 66Q50 62 61 66M34 79Q50 74 66 79" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="knight">
+      <path d="M24 87Q19 87 20 82C23 73 20 64 20 56C19 40 29 28 41 25Q43 24 48 24L52 17Q58 20 60 29L68 22L69 35Q73 43 84 54Q89 61 81 66Q77 68 72 64Q66 61 60 61Q53 62 51 59Q48 69 61 77Q66 80 67 84Q68 87 63 87Z"/>
+      <path d="M40 31C28 36 27 50 28 62Q29 73 26 80M54 52Q52 55 51 59M77 56L80 57M24 80H61" fill="none" stroke="currentColor" stroke-width="2.7"/>
+      <circle cx="63" cy="42" r="2.9" fill="currentColor" stroke="none"/>
+    </g>
+    <g id="rook">
+      <path d="M23 27H33Q35 27 35 29V36H43V29Q43 27 45 27H55Q57 27 57 29V36H65V29Q65 27 67 27H77Q79 27 79 29V44Q79 47 76 49L65 56Q61 66 67 73L76 79Q79 81 79 84Q79 87 76 87H24Q21 87 21 84Q21 81 24 79L33 73Q39 66 35 56L24 49Q21 47 21 44V29Q21 27 23 27Z"/>
+      <path d="M23 45H77M35 55H65M33 73H67M26 80H74" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="pawn">
+      <path d="M50 32A11 11 0 0 1 57 52Q57 53 59 54Q63 56 60 60Q59 61 57 61C60 69 70 69 73 82Q74 87 70 87H30Q26 87 27 82C30 69 40 69 43 61Q41 61 40 60Q37 56 41 54Q43 53 43 52A11 11 0 0 1 50 32Z"/>
+      <path d="M43 61H57M30 80Q50 75 70 80" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+  </defs>
+  <g stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+    <g fill="url(#porcelain)" stroke="#242227" color="#39363c">
+      <g transform="translate(0 0) translate(50 87.5) scale(0.96 0.9082) translate(-50 -88.6719)"><use href="#king"/></g>
+      <g transform="translate(100 0) translate(50 87.5) scale(0.96 0.9495) translate(-50 -88.6719)"><use href="#queen"/></g>
+      <g transform="translate(200 0) translate(50 87.5) scale(1.02 0.9792) translate(-50 -88.6719)"><use href="#bishop"/></g>
+      <g transform="translate(300 0) translate(50 87.5) scale(1.02 1.0000) translate(-50 -88.6719)"><use href="#knight"/></g>
+      <g transform="translate(400 0) translate(50 87.5) scale(1.03 1.1605) translate(-50 -88.6719)"><use href="#rook"/></g>
+      <g transform="translate(500 0) translate(50 87.5) scale(1.06 1.2533) translate(-50 -88.6719)"><use href="#pawn"/></g>
+    </g>
+    <g fill="url(#onyx)" stroke="#151419" color="#d5d0ca" transform="translate(0 100)">
+      <g transform="translate(0 0) translate(50 87.5) scale(0.96 0.9082) translate(-50 -88.6719)"><use href="#king"/></g>
+      <g transform="translate(100 0) translate(50 87.5) scale(0.96 0.9495) translate(-50 -88.6719)"><use href="#queen"/></g>
+      <g transform="translate(200 0) translate(50 87.5) scale(1.02 0.9792) translate(-50 -88.6719)"><use href="#bishop"/></g>
+      <g transform="translate(300 0) translate(50 87.5) scale(1.02 1.0000) translate(-50 -88.6719)"><use href="#knight"/></g>
+      <g transform="translate(400 0) translate(50 87.5) scale(1.03 1.1605) translate(-50 -88.6719)"><use href="#rook"/></g>
+      <g transform="translate(500 0) translate(50 87.5) scale(1.06 1.2533) translate(-50 -88.6719)"><use href="#pawn"/></g>
+    </g>
+  </g>
+</svg>

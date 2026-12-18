@@ -60,6 +60,20 @@ pub fn open(path: &Path) -> Result<Connection> {
     if db.query_row("SELECT count(*) FROM pragma_table_info('games') WHERE name='title'", [], |r| r.get::<_, i64>(0))? == 0 {
         db.execute_batch("ALTER TABLE games ADD COLUMN title TEXT NOT NULL DEFAULT '';")?;
     }
+    // Each game's number of lines, kept by import() and save() so the library list never replays games.
+    if db.query_row("SELECT count(*) FROM pragma_table_info('games') WHERE name='lines'", [], |r| r.get::<_, i64>(0))? == 0 {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("ALTER TABLE games ADD COLUMN lines INTEGER NOT NULL DEFAULT 0;")?;
+        {
+            let mut read = tx.prepare("SELECT id, body FROM games")?;
+            let mut write = tx.prepare("UPDATE games SET lines=? WHERE id=?")?;
+            for row in read.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, body) = row?;
+                write.execute(params![serde_json::from_str::<Game>(&body).map_or(0, |g| g.line_count()), id])?;
+            }
+        }
+        tx.commit()?;
+    }
     db.execute_batch("PRAGMA user_version=2;")?;
     Ok(db)
 }
@@ -109,6 +123,8 @@ pub struct Row {
     pub result: String,
     pub eco: String,
     pub starred: bool,
+    /// Lines from the start to a last move, stored when the game is imported or saved.
+    pub lines: i64,
     /// Every tag on the game and its positions, sorted; filled by search() only.
     pub labels: Vec<String>,
     /// The breadcrumb for a jump result, if the game is in a folder.
@@ -195,6 +211,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         eco: r.get(6)?,
         starred: r.get(7)?,
         title: r.get(8)?,
+        lines: r.get(9)?,
         labels: Vec::new(),
         folder_path: None,
     })
@@ -210,7 +227,7 @@ pub fn jump(db: &Connection, query: &str) -> Result<Vec<Row>> {
         .collect();
     let sql = format!(
         "WITH RECURSIVE matches AS MATERIALIZED (
-            SELECT id, white, black, event, date, result, eco, starred, title, folder
+            SELECT id, white, black, event, date, result, eco, starred, title, lines, folder
             FROM games WHERE 1 {} ORDER BY id DESC LIMIT 10
         ), breadcrumbs(game, parent, path) AS (
             SELECT m.id, f.parent, f.name FROM matches m JOIN folders f ON f.id = m.folder
@@ -218,7 +235,7 @@ pub fn jump(db: &Connection, query: &str) -> Result<Vec<Row>> {
             SELECT b.game, f.parent, f.name || ' › ' || b.path
             FROM breadcrumbs b JOIN folders f ON f.id = b.parent
         )
-        SELECT m.id, m.white, m.black, m.event, m.date, m.result, m.eco, m.starred, m.title, b.path
+        SELECT m.id, m.white, m.black, m.event, m.date, m.result, m.eco, m.starred, m.title, m.lines, b.path
         FROM matches m LEFT JOIN breadcrumbs b ON b.game = m.id AND b.parent IS NULL
         ORDER BY m.id DESC",
         " AND (title || ' ' || white || ' ' || black) LIKE ? ESCAPE '\\'".repeat(words.len())
@@ -227,7 +244,7 @@ pub fn jump(db: &Connection, query: &str) -> Result<Vec<Row>> {
         .prepare(&sql)?
         .query_map(rusqlite::params_from_iter(words), |r| {
             let mut game = row(r)?;
-            game.folder_path = r.get(9)?;
+            game.folder_path = r.get(10)?;
             Ok(game)
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -242,7 +259,7 @@ pub fn search(db: &Connection, filter: &Filter, before: i64) -> Result<Page> {
         |r| r.get(0),
     )?;
     let all = db.query_row("SELECT count(*) FROM games", [], |r| r.get(0))?;
-    let mut stmt = db.prepare(&format!("SELECT id, white, black, event, date, result, eco, starred, title FROM games {clause} AND id < ?7 ORDER BY id DESC LIMIT ?8"))?;
+    let mut stmt = db.prepare(&format!("SELECT id, white, black, event, date, result, eco, starred, title, lines FROM games {clause} AND id < ?7 ORDER BY id DESC LIMIT ?8"))?;
     let mut rows = stmt
         .query_map(
             params![
@@ -435,7 +452,7 @@ pub fn save(db: &Connection, loaded: &Loaded) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     anyhow::ensure!(
         tx.execute(
-            "UPDATE games SET notes=?1,starred=?2,search_text=?3,body=?5,white=?6,black=?7,date=?8,event=?9,title=?10,result=?11,eco=?12 WHERE id=?4",
+            "UPDATE games SET notes=?1,starred=?2,search_text=?3,body=?5,white=?6,black=?7,date=?8,event=?9,title=?10,result=?11,eco=?12,lines=?13 WHERE id=?4",
             params![
                 serde_json::to_string(&loaded.notes)?,
                 loaded.starred,
@@ -448,7 +465,8 @@ pub fn save(db: &Connection, loaded: &Loaded) -> Result<()> {
                 loaded.game.tag("Event"),
                 loaded.game.tag("Title"),
                 loaded.game.tag("Result"),
-                loaded.game.tag("ECO")
+                loaded.game.tag("ECO"),
+                loaded.game.line_count()
             ]
         )? == 1,
         "Game no longer exists"
@@ -509,7 +527,7 @@ pub fn import(
                 let game = game?;
                 let body = serde_json::to_string(&game)?;
                 let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
-                let inserted = tx.execute("INSERT OR IGNORE INTO games(hash,white,black,event,date,result,eco,source,body,search_text,title) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![hash,game.tag("White"),game.tag("Black"),game.tag("Event"),game.tag("Date"),game.tag("Result"),game.tag("ECO"),source,body,search_text(&game,&Notes::new()),game.tag("Title")])?;
+                let inserted = tx.execute("INSERT OR IGNORE INTO games(hash,white,black,event,date,result,eco,source,body,search_text,title,lines) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![hash,game.tag("White"),game.tag("Black"),game.tag("Event"),game.tag("Date"),game.tag("Result"),game.tag("ECO"),source,body,search_text(&game,&Notes::new()),game.tag("Title"),game.line_count()])?;
                 batch.read += 1;
                 if inserted == 1 {
                     batch.imported += 1;
@@ -852,6 +870,7 @@ mod tests {
         };
         let page = search(&db, &filter, i64::MAX).unwrap();
         assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].lines, 1, "import stores the line count");
         let events = events(&db).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!((events[1].name.as_str(), events[1].games, events[1].last.as_deref()), ("Candidates", 1, None));

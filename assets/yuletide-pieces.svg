@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1536" height="512" viewBox="0 0 600 200">
+  <defs>
+    <linearGradient id="snow" x1="0" x2=".8" y1="0" y2="1">
+      <stop stop-color="#fffdf3"/>
+      <stop offset=".68" stop-color="#f8ebd3"/>
+      <stop offset="1" stop-color="#e1c4a0"/>
+    </linearGradient>
+    <linearGradient id="cranberry" x1="0" x2=".8" y1="0" y2="1">
+      <stop stop-color="#ae3548"/>
+      <stop offset=".68" stop-color="#832136"/>
+      <stop offset="1" stop-color="#591627"/>
+    </linearGradient>
+    <g id="king">
+      <path d="M50 10V32M42 18H58" fill="none" stroke="#543225" stroke-width="6.8"/>
+      <path d="M50 10V32M42 18H58" fill="none" stroke="#f0c05e" stroke-width="3.1"/>
+      <path d="M27 67C25 59 17 53 17 44C17 34 27 30 36 34Q45 38 50 48Q55 38 64 34C73 30 83 34 83 44C83 53 75 59 73 67Q71 74 77 82Q80 88 73 88H27Q20 88 23 82Q29 74 27 67Z"/>
+      <path d="M50 48V58" fill="none" stroke="currentColor"/>
+      <path d="M25 59Q50 52 75 59L72 69Q65 67 61 70Q55 67 50 70Q44 67 39 70Q34 67 28 69Z" fill="#fff3db"/>
+      <path d="M25 81Q50 76 75 81" fill="none" stroke="currentColor" stroke-width="2.7"/>
+      <path d="M50 72L55 77L50 82L45 77Z" fill="#edb85a" stroke-width="2"/>
+    </g>
+    <g id="queen">
+      <path d="M23 33L38 44L50 26L62 44L77 33L70 61Q65 72 76 82Q80 88 73 88H27Q20 88 24 82Q35 72 30 61Z"/>
+      <path d="M50 13L53 19L60 20L55 25L56 32L50 29L44 32L45 25L40 20L47 19Z" fill="#f3c35f" stroke-width="2.5"/>
+      <circle cx="23" cy="31" r="5" fill="#f3c35f" stroke-width="2.5"/>
+      <circle cx="77" cy="31" r="5" fill="#f3c35f" stroke-width="2.5"/>
+      <path d="M30 57Q40 63 50 54Q60 63 70 57" fill="none" stroke="currentColor" stroke-width="2.9"/>
+      <circle cx="50" cy="49" r="3" fill="currentColor" stroke="none"/>
+      <path d="M32 68Q50 64 68 68M27 81Q50 76 73 81" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="bishop">
+      <path d="M50 22Q59 30 64 38L49 48L54 54L68 44Q78 59 61 66Q63 76 71 81Q77 88 70 88H30Q23 88 29 81Q37 76 39 66C24 59 27 47 37 36Q43 28 50 22Z"/>
+      <circle cx="50" cy="21" r="4.7" fill="#f3c35f" stroke-width="2.4"/>
+      <path d="M33 53Q42 48 53 41M38 61Q47 58 54 54" fill="none" stroke="currentColor" stroke-width="2.8"/>
+      <path d="M39 66Q50 62 61 66M34 79Q50 75 66 79" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="knight">
+      <path transform="translate(0 10) scale(1 .72)" d="M45 35Q43 24 34 22Q31 20 31 16M38 24Q43 20 42 13M44 29Q54 26 55 18" fill="none" stroke="#543225" stroke-width="7"/>
+      <path transform="translate(0 10) scale(1 .72)" d="M45 35Q43 24 34 22Q31 20 31 16M38 24Q43 20 42 13M44 29Q54 26 55 18" fill="none" stroke="#f0c05e" stroke-width="3.2"/>
+      <path d="M65 88H24Q20 88 22 82C27 71 24 64 26 54Q28 43 39 37L53 33Q59 25 68 27L64 36Q71 41 74 50L83 56Q88 61 82 66Q76 70 69 65L56 62Q52 72 63 79Q72 88 65 88Z"/>
+      <path d="M27 63Q41 71 54 66L56 72Q40 77 26 70Z" fill="#2d654f"/>
+      <circle cx="43" cy="73" r="4.5" fill="#f3c35f" stroke-width="2.1"/>
+      <circle cx="63" cy="46" r="2.8" fill="currentColor" stroke="none"/>
+      <circle cx="81" cy="59" r="4.6" fill="#e2655d" stroke-width="2"/>
+      <path d="M26 81H63" fill="none" stroke="currentColor" stroke-width="2.5"/>
+    </g>
+    <g id="rook">
+      <path d="M23 27H33V36H43V27H57V36H67V27H77V45Q77 48 74 50L65 56L64 71L75 79Q78 81 78 85Q78 88 75 88H25Q22 88 22 85Q22 81 25 79L36 71L35 56L26 50Q23 48 23 45Z"/>
+      <path d="M23 41Q29 38 34 41Q40 45 45 41Q50 38 55 41Q61 45 66 41Q71 38 77 41V46Q77 49 73 51L66 55H34L27 51Q23 49 23 46Z" fill="#fff3db"/>
+      <circle cx="50" cy="65" r="7" fill="#2d654f" stroke-width="2.5"/>
+      <circle cx="50" cy="65" r="2.2" fill="#f3c35f" stroke="none"/>
+      <path d="M26 80H74" fill="none" stroke="currentColor" stroke-width="2.7"/>
+    </g>
+    <g id="pawn">
+      <path d="M50 33A11 11 0 0 1 57 53Q57 55 60 56Q66 58 63 63Q71 70 73 82Q74 88 70 88H30Q26 88 27 82Q29 70 37 63Q34 58 40 56Q43 55 43 53A11 11 0 0 1 50 33Z"/>
+      <path d="M38 55Q50 58 62 55L63 61L65 73Q62 76 56 74L55 63Q44 65 37 61Z" fill="#2d654f" stroke-width="2.3"/>
+      <path d="M46 44H46.1M54 44H54.1" fill="none" stroke="currentColor" stroke-width="3.1"/>
+      <path d="M49 48L55 49" fill="none" stroke="#ef9a4c" stroke-width="2.9"/>
+      <path d="M30 82Q50 78 70 82" fill="none" stroke="currentColor" stroke-width="2.6"/>
+    </g>
+  </defs>
+  <g stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+    <g fill="url(#snow)" stroke="#523329" color="#8c3840">
+      <g transform="translate(0 0) translate(50 87.5) scale(0.97 0.8868) translate(-50 -89.4531)"><use href="#king"/></g>
+      <g transform="translate(100 0) translate(50 87.5) scale(1 0.9447) translate(-50 -89.4531)"><use href="#queen"/></g>
+      <g transform="translate(200 0) translate(50 87.5) scale(1.02 0.9895) translate(-50 -89.4531)"><use href="#bishop"/></g>
+      <g transform="translate(300 0) translate(50 87.5) scale(1 1.1200) translate(-50 -89.4531)"><use href="#knight"/></g>
+      <g transform="translate(400 0) translate(50 87.5) scale(1.04 1.1463) translate(-50 -89.4531)"><use href="#rook"/></g>
+      <g transform="translate(500 0) translate(50 87.5) scale(1.08 1.2617) translate(-50 -89.4531)"><use href="#pawn"/></g>
+    </g>
+    <g fill="url(#cranberry)" stroke="#451522" color="#ffce88" transform="translate(0 100)">
+      <g transform="translate(0 0) translate(50 87.5) scale(0.97 0.8868) translate(-50 -89.4531)"><use href="#king"/></g>
+      <g transform="translate(100 0) translate(50 87.5) scale(1 0.9447) translate(-50 -89.4531)"><use href="#queen"/></g>
+      <g transform="translate(200 0) translate(50 87.5) scale(1.02 0.9895) translate(-50 -89.4531)"><use href="#bishop"/></g>
+      <g transform="translate(300 0) translate(50 87.5) scale(1 1.1200) translate(-50 -89.4531)"><use href="#knight"/></g>
+      <g transform="translate(400 0) translate(50 87.5) scale(1.04 1.1463) translate(-50 -89.4531)"><use href="#rook"/></g>
+      <g transform="translate(500 0) translate(50 87.5) scale(1.08 1.2617) translate(-50 -89.4531)"><use href="#pawn"/></g>
+    </g>
+  </g>
+</svg>

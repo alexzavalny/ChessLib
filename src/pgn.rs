@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use pgn_reader::{Nag, Outcome, RawComment, RawTag, SanPlus, Skip, Visitor};
 use serde::{Deserialize, Serialize};
-use shakmaty::{CastlingMode, Chess, Move, Position, fen::Fen, san::SanPlus as ChessSan};
+use shakmaty::{ByColor, ByRole, CastlingMode, Chess, Move, Position, fen::Fen, san::SanPlus as ChessSan};
 use std::{collections::BTreeMap, ops::ControlFlow};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,6 +103,11 @@ impl Game {
         }
     }
 
+    /// Lines from the start to a last move, the reader's added variations included; 0 when there are no moves.
+    pub fn line_count(&self) -> i64 {
+        self.replay().map_or(0, |r| r.nodes[1..].iter().filter(|n| n.children.is_empty()).count() as i64)
+    }
+
     pub fn replay(&self) -> Result<Replay> {
         let initial = self.initial()?;
         let mut depth = 0usize;
@@ -118,6 +123,7 @@ impl Game {
         // Main-line IDs come first, so they remain the old note indices.
         let root = Node {
             position: Some(initial),
+            captures: ByColor::default(),
             parent: None,
             children: vec![],
             san: String::new(),
@@ -528,6 +534,8 @@ impl Game {
 #[derive(Clone)]
 pub struct Node {
     pub position: Option<Chess>,
+    /// Pieces captured on this line since the starting position, indexed by the capturing side.
+    pub captures: ByColor<ByRole<u8>>,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     pub san: String,
@@ -584,14 +592,19 @@ fn write_tokens(replay: &Replay, order: &dyn Fn(usize) -> Vec<usize>, mut node: 
 
 impl Replay {
     fn node_after(&self, parent: usize, san: &str) -> Node {
+        let mut captures = self.nodes[parent].captures;
         let position = self.nodes[parent].position.as_ref().and_then(|pos| {
             let movement = san.parse::<ChessSan>().ok()?.san.to_move(pos).ok()?;
+            if let Some(role) = movement.capture() {
+                captures[pos.turn()][role] += 1;
+            }
             let mut next = pos.clone();
             next.play_unchecked(movement);
             Some(next)
         });
         Node {
             position,
+            captures,
             parent: Some(parent),
             children: vec![],
             san: san.into(),
@@ -855,6 +868,16 @@ mod tests {
             .unwrap()
     }
     #[test]
+    fn line_count_counts_every_line_end() {
+        assert_eq!(parse("[Result \"*\"]\n\n*").line_count(), 0);
+        assert_eq!(parse("1. e4 e5 *").line_count(), 1);
+        let mut game = parse("1. e4 e5 (1... c5 (1... e6) 2. Nf3) 2. Nf3 *");
+        assert_eq!(game.line_count(), 3);
+        // An added move after a line's end extends it; one beside an existing move starts a new line.
+        game.study.push(StudyMove { parent: 2, san: "Nc3".into() });
+        assert_eq!(game.line_count(), 4);
+    }
+    #[test]
     fn variations_notes_and_unicode_round_trip() {
         let game = parse(
             "[White \"Таль\"]\n[Result \"1-0\"]\n\n1. e4 {original} e5 (1... c5 $1 (1... e6)) 2. Nf3 Nc6 1-0",
@@ -895,6 +918,38 @@ mod tests {
         let pos = replay.nodes[parent].position.as_ref().unwrap();
         let movement = san.parse::<ChessSan>().unwrap().san.to_move(pos).unwrap();
         game.play(replay, parent, movement).unwrap()
+    }
+
+    #[test]
+    fn captures_count_en_passant_in_the_played_line() {
+        let mut game = parse("1. e4 a6 2. e5 d5 *");
+        let mut replay = game.replay().unwrap();
+        let capture = play_san(&mut game, &mut replay, 4, "exd6");
+        let quiet = play_san(&mut game, &mut replay, 4, "Nf3");
+        assert_eq!(replay.nodes[capture].captures.white.pawn, 1);
+        assert_eq!(replay.nodes[capture].captures.black, ByRole::default());
+        assert_eq!(replay.nodes[4].captures, ByColor::default());
+        assert_eq!(replay.nodes[quiet].captures, ByColor::default());
+    }
+
+    #[test]
+    fn material_and_captures_follow_promotions_from_a_custom_start() {
+        let game = parse("[FEN \"1r5k/P7/8/8/8/8/8/K7 w - - 0 42\"]\n\n42. a8=Q (42. axb8=N) Rxa8+ *");
+        let replay = game.replay().unwrap();
+        let underpromotion = replay.nodes[0].children[1];
+        let balance = |id: usize| {
+            crate::engine::material_balance(replay.nodes[id].position.as_ref().unwrap(), shakmaty::Color::White)
+        };
+        assert_eq!(replay.nodes[0].captures, ByColor::default());
+        assert_eq!(balance(0), -4);
+        assert_eq!(replay.nodes[1].captures, ByColor::default());
+        assert_eq!(balance(1), 4);
+        assert_eq!(replay.nodes[2].captures.black.queen, 1);
+        assert_eq!(replay.nodes[2].captures.black.pawn, 0);
+        assert_eq!(balance(2), -5);
+        assert_eq!(replay.nodes[underpromotion].captures.white.rook, 1);
+        assert_eq!(replay.nodes[underpromotion].captures.black, ByRole::default());
+        assert_eq!(balance(underpromotion), 3);
     }
 
     #[test]

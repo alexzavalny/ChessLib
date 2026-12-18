@@ -11,9 +11,9 @@ use objc2::{
     runtime::{AnyObject, NSObject},
     sel,
 };
-use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSSound};
+use objc2_app_kit::{NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem, NSSound};
 use objc2_foundation::{NSData, NSString, NSUserDefaults, ns_string};
-use shakmaty::{Color, EnPassantMode, Move, Piece, Position, Role, Setup, Square, fen::Fen};
+use shakmaty::{ByColor, ByRole, Color, EnPassantMode, Move, Piece, Position, Role, Setup, Square, fen::Fen};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -38,8 +38,12 @@ const BRILLIANT: Color32 = Color32::from_rgb(28, 176, 246);
 const BLUNDER: Color32 = Color32::from_rgb(206, 17, 30);
 const RIBBON_LIGHT: Color32 = Color32::from_rgb(239, 116, 33);
 const LIBRARY_PAPER: Color32 = Color32::from_rgb(250, 247, 239);
-const LIBRARY_RULE: Color32 = Color32::from_rgb(225, 219, 206);
-const LIBRARY_SELECTION: Color32 = Color32::from_rgb(228, 238, 226);
+const LIBRARY_RULE: Color32 = Color32::from_rgb(195, 185, 165);
+const LIBRARY_DESK: Color32 = Color32::from_rgb(224, 215, 198);
+const LIBRARY_CARD: Color32 = Color32::from_rgb(230, 221, 204);
+const LIBRARY_FIELD: Color32 = Color32::from_rgb(247, 244, 235);
+const LIBRARY_GOLD: Color32 = Color32::from_rgb(221, 151, 55);
+const LIBRARY_SELECTION: Color32 = Color32::from_rgb(209, 215, 186);
 const INK: Color32 = Color32::from_rgb(38, 40, 32);
 const MUTED: Color32 = Color32::from_rgb(112, 100, 80);
 
@@ -47,10 +51,23 @@ const MUTED: Color32 = Color32::from_rgb(112, 100, 80);
 struct PlaySettings {
     human: Color,
     level: u8,
+    /// Play Maia, a net that moves like a human of `rating`, instead of Stockfish at `level`.
+    maia: bool,
+    rating: u16,
     show_evaluation: bool,
 }
 /// What the "Play vs computer" dialog starts with, from its button or P.
-const NEW_PLAY: PlaySettings = PlaySettings { human: Color::White, level: 5, show_evaluation: true };
+const NEW_PLAY: PlaySettings = PlaySettings { human: Color::White, level: 5, maia: false, rating: 1500, show_evaluation: true };
+
+impl PlaySettings {
+    fn opponent(&self) -> &'static str {
+        if self.maia { "Maia" } else { "Stockfish" }
+    }
+
+    fn strength(&self) -> String {
+        if self.maia { format!("Rating {}", self.rating) } else { format!("Level {}", self.level) }
+    }
+}
 
 /// What leaves the open game, held while the "Save changes?" dialog asks about unsaved edits.
 #[derive(Clone, Copy)]
@@ -100,6 +117,8 @@ struct Practice {
     record: HashMap<practice::Key, practice::Card>,
     /// Only the lines with a move the student missed before, the move missed most first.
     most_missed: bool,
+    /// Each next line is picked at random out of those left instead of by schedule.
+    random: bool,
     /// The line being practised, and the index on it the board goes back to before going on.
     line: usize,
     start: usize,
@@ -128,11 +147,11 @@ struct Practice {
 impl Practice {
     /// Practice for `color` on `book`; it has no lines when the book has no move for that side, and
     /// nothing to do with `most_missed` when the student has missed none of them.
-    fn new(student: (i64, String), color: Color, book: Replay, notes: crate::pgn::Notes, record: HashMap<practice::Key, practice::Card>, most_missed: bool) -> Self {
+    fn new(student: (i64, String), color: Color, book: Replay, notes: crate::pgn::Notes, record: HashMap<practice::Key, practice::Card>, most_missed: bool, random: bool) -> Self {
         let cards = practice::cards(&book, color);
         let lines = practice::lines(&book, &cards);
         let mut practice = Practice {
-            student, color, book, notes, cards, lines, record, most_missed,
+            student, color, book, notes, cards, lines, record, most_missed, random,
             line: 0, start: 0, rewinding: false, book_at: 0, wait: Instant::now(),
             missed: false, feedback: String::new(), line_mistakes: 0, score: (0, 0, 0), todo: vec![], sound: None,
             shown: HashSet::new(), again: false,
@@ -154,7 +173,12 @@ impl Practice {
     fn next_line(&mut self, last: Option<usize>) {
         let now = practice::now();
         if !std::mem::take(&mut self.again) {
-            self.line = practice::pick(&self.lines, &self.cards, &self.record, now, &self.todo, last, self.most_missed);
+            self.line = if self.random {
+                // RandomState is seeded randomly and differs on every call: enough for a shuffle.
+                practice::random(&self.todo, last, std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), now))
+            } else {
+                practice::pick(&self.lines, &self.cards, &self.record, now, &self.todo, last, self.most_missed)
+            };
         }
         self.start = practice::start(&self.book, &self.lines[self.line], self.book_at, &self.cards, &self.record, now);
         self.rewinding = true;
@@ -321,7 +345,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = (egui::Context, Cell<Option<isize>>)]
-    /// Receives the File menu's items and keeps the picked item's tag for the next frame.
+    /// Receives the File and View menus' items and keeps the picked item's tag for the next frame.
     struct MenuTarget;
 
     impl MenuTarget {
@@ -338,23 +362,218 @@ const IMPORT: isize = 0;
 const EXPORT_GAME: isize = 1;
 const EXPORT_RESULTS: isize = 2;
 const COPY_IMAGE: isize = 3;
+/// A View menu item's tag is this plus its panel's index in `PANELS`.
+const VIEW: isize = 100;
 
-/// File ▸ Import PGN… (⌘O), Export Game… (⌘E), Export Results… (⇧⌘E) and Copy Board Image… (⇧⌘C) in the macOS menu bar.
-struct FileMenu {
-    target: Retained<MenuTarget>,
-    items: [Retained<NSMenuItem>; 4],
+/// The panels View toggles, in menu order; ⌘1…⌘9, ⌘0 follow it. Their indexes are `App::shown`'s.
+const PANELS: [&str; 10] = ["Library", "Study Desk", "Moves", "Notes", "Stockfish", "Game Review", "Game Details & PGN", "Game Header", "Evaluation Bar", "Evaluation Graph"];
+const LIBRARY: usize = 0;
+const DESK: usize = 1;
+const MOVES: usize = 2;
+const NOTES: usize = 3;
+const STOCKFISH: usize = 4;
+const REVIEW: usize = 5;
+const DETAILS: usize = 6;
+const HEADER: usize = 7;
+const EVALUATION_BAR: usize = 8;
+const GRAPH: usize = 9;
+const THEMES: isize = 200;
+const FONTS: isize = 300;
+
+/// The interface typeface, picked in View ▸ Font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Font {
+    Inter,
+    FiraSans,
+    SourceSerif,
 }
 
-impl FileMenu {
+impl Font {
+    const ALL: [Self; 3] = [Self::Inter, Self::FiraSans, Self::SourceSerif];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Inter => "Inter",
+            Self::FiraSans => "Fira Sans",
+            Self::SourceSerif => "Source Serif",
+        }
+    }
+
+    /// Regular and semibold faces.
+    fn faces(self) -> [&'static [u8]; 2] {
+        match self {
+            Self::Inter => [include_bytes!("../assets/Inter-Regular.ttf"), include_bytes!("../assets/Inter-SemiBold.ttf")],
+            Self::FiraSans => [include_bytes!("../assets/FiraSans-Regular.ttf"), include_bytes!("../assets/FiraSans-SemiBold.ttf")],
+            Self::SourceSerif => [include_bytes!("../assets/SourceSerif4-Regular.ttf"), include_bytes!("../assets/SourceSerif4-SemiBold.ttf")],
+        }
+    }
+
+    /// Puts this font first in the proportional stack and its semibold in `desk_bold`'s; egui's own fonts stay as fallback.
+    fn apply(self, ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+        let [regular, bold] = self.faces();
+        fonts.font_data.insert("regular".into(), egui::FontData::from_static(regular).into());
+        fonts.font_data.insert("bold".into(), egui::FontData::from_static(bold).into());
+        let proportional = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+        proportional.insert(0, "regular".into());
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+            fonts.font_data.insert("symbols".into(), egui::FontData::from_owned(bytes).into());
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().push("symbols".into());
+        }
+        let fallback = fonts.families[&egui::FontFamily::Proportional][1..].to_vec();
+        fonts.families.insert(egui::FontFamily::Name("bold".into()), [vec!["bold".into()], fallback].concat());
+        ctx.set_fonts(fonts);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Theme {
+    Stone,
+    Folio,
+    Cameo,
+    Yuletide,
+    Marble,
+    Playroom,
+}
+
+impl Theme {
+    const ALL: [Self; 6] = [Self::Stone, Self::Folio, Self::Cameo, Self::Yuletide, Self::Marble, Self::Playroom];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Stone => "Stone",
+            Self::Folio => "Folio",
+            Self::Cameo => "Cameo",
+            Self::Yuletide => "Yuletide",
+            Self::Marble => "Marble",
+            Self::Playroom => "Playroom",
+        }
+    }
+
+    fn from_preferences(theme: Option<&str>, pieces: Option<&str>, board: Option<&str>) -> Self {
+        [theme, pieces].into_iter().flatten()
+            .find_map(|title| Self::ALL.into_iter().find(|theme| theme.title() == title))
+            .unwrap_or_else(|| match board {
+                Some("Walnut") => Self::Folio,
+                Some("Slate") => Self::Marble,
+                Some("Plum") => Self::Cameo,
+                _ => Self::Stone,
+            })
+    }
+
+    fn load_pieces(self, ctx: &egui::Context) -> egui::TextureHandle {
+        let png: &[u8] = match self {
+            Self::Stone => include_bytes!("../assets/stone-pieces.png"),
+            Self::Folio => include_bytes!("../assets/folio-pieces.png"),
+            Self::Cameo => include_bytes!("../assets/cameo-pieces.png"),
+            Self::Yuletide => include_bytes!("../assets/yuletide-pieces.png"),
+            Self::Marble => include_bytes!("../assets/marble-pieces.png"),
+            Self::Playroom => include_bytes!("../assets/playroom-pieces.png"),
+        };
+        let art = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .expect("embedded chess piece atlas must be a valid PNG")
+            .into_rgba8();
+        debug_assert_eq!(art.dimensions(), (1536, 512));
+        ctx.load_texture(
+            self.title(),
+            egui::ColorImage::from_rgba_unmultiplied([1536, 512], art.as_raw()),
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        )
+    }
+
+    fn frame(self) -> Color32 {
+        match self {
+            Self::Stone => CLOTH,
+            Self::Folio => Color32::from_rgb(79, 48, 34),
+            Self::Cameo => Color32::from_rgb(65, 44, 66),
+            Self::Yuletide => Color32::from_rgb(31, 72, 60),
+            Self::Marble => Color32::from_rgb(37, 56, 73),
+            Self::Playroom => Color32::from_rgb(43, 76, 100),
+        }
+    }
+
+    fn square_tint(self, light: bool, changed: bool) -> Color32 {
+        // Light and dark squares followed by their last-move highlights.
+        let colors = match self {
+            Self::Stone => [[255, 250, 231], [128, 157, 132], [241, 239, 169], [181, 193, 119]],
+            Self::Folio => [[248, 228, 196], [181, 139, 101], [246, 232, 153], [190, 169, 99]],
+            Self::Cameo => [[247, 234, 242], [173, 145, 173], [248, 225, 175], [196, 159, 113]],
+            Self::Yuletide => [[250, 239, 215], [105, 156, 137], [245, 229, 155], [162, 181, 126]],
+            Self::Marble => [[237, 242, 245], [135, 159, 181], [243, 224, 161], [178, 179, 125]],
+            Self::Playroom => [[235, 250, 226], [136, 184, 206], [247, 235, 159], [171, 195, 122]],
+        };
+        let [r, g, b] = colors[2 * usize::from(changed) + usize::from(!light)];
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+struct BoardArt {
+    theme: Theme,
+    pieces: egui::TextureHandle,
+    grain: Option<egui::TextureHandle>,
+}
+
+impl BoardArt {
+    fn load(ctx: &egui::Context, theme: Theme, bookcloth: &egui::TextureHandle) -> Self {
+        let grain = match theme {
+            Theme::Stone | Theme::Yuletide => Some(bookcloth.clone()),
+            Theme::Folio => Some(load_grain(ctx, "Walnut grain", include_bytes!("../assets/board-walnut.png"))),
+            Theme::Marble => Some(load_grain(ctx, "Slate grain", include_bytes!("../assets/board-slate.png"))),
+            Theme::Cameo | Theme::Playroom => None,
+        };
+        Self { theme, pieces: theme.load_pieces(ctx), grain }
+    }
+
+    fn paint_square(&self, painter: &egui::Painter, rect: egui::Rect, [col, row]: [usize; 2], changed: bool, selected: bool) {
+        let tint = if selected {
+            Color32::from_rgb(250, 213, 100)
+        } else {
+            self.theme.square_tint((col + row) % 2 == 0, changed)
+        };
+        if let Some(grain) = &self.grain {
+            let step = if matches!(self.theme, Theme::Stone | Theme::Yuletide) { 0.5 } else { 0.125 };
+            let uv = egui::Rect::from_min_size(egui::pos2(col as f32 * step, row as f32 * step), Vec2::splat(step));
+            painter.image(grain.id(), rect, uv, tint);
+        } else {
+            painter.rect_filled(rect, 0.0, tint);
+        }
+    }
+}
+
+const BOOKCLOTH: &[u8] = include_bytes!("../assets/bookcloth.png");
+
+fn load_grain(ctx: &egui::Context, title: &str, png: &[u8]) -> egui::TextureHandle {
+    let gray = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .expect("embedded grain texture must be a valid PNG")
+        .into_luma8();
+    ctx.load_texture(
+        title,
+        egui::ColorImage::from_gray([gray.width() as usize, gray.height() as usize], gray.as_raw()),
+        egui::TextureOptions::LINEAR_MIRRORED_REPEAT.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+    )
+}
+
+/// ChessLib's native File and View menus.
+struct MenuBar {
+    target: Retained<MenuTarget>,
+    items: [Retained<NSMenuItem>; 4],
+    panels: [Retained<NSMenuItem>; PANELS.len()],
+    themes: [Retained<NSMenuItem>; Theme::ALL.len()],
+    fonts: [Retained<NSMenuItem>; Font::ALL.len()],
+}
+
+impl MenuBar {
     /// None off the main thread or without winit's menu bar, as in tests.
     fn new(ctx: &egui::Context) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let bar = NSApplication::sharedApplication(mtm).mainMenu()?;
         let target: Retained<MenuTarget> = unsafe { msg_send![super(mtm.alloc::<MenuTarget>().set_ivars((ctx.clone(), Cell::new(None)))), init] };
         let menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("File"));
+        let view = NSMenu::initWithTitle(mtm.alloc(), ns_string!("View"));
         // update enables the items itself; AppKit would enable them whenever the target answers pick:.
         menu.setAutoenablesItems(false);
-        let add = |title: &NSString, key: &NSString, tag| {
+        view.setAutoenablesItems(false);
+        let add = |menu: &NSMenu, title: &NSString, key: &NSString, tag| {
             // SAFETY: pick: is MenuTarget's action method and takes the item as its sender.
             let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(sel!(pick:)), key) };
             let receiver: &AnyObject = &target;
@@ -363,17 +582,42 @@ impl FileMenu {
             menu.addItem(&item);
             item
         };
-        let import = add(ns_string!("Import PGN…"), ns_string!("o"), IMPORT);
+        let import = add(&menu, ns_string!("Import PGN…"), ns_string!("o"), IMPORT);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         // An uppercase key equivalent adds Shift.
-        let game = add(ns_string!("Export Game…"), ns_string!("e"), EXPORT_GAME);
-        let results = add(ns_string!("Export Results…"), ns_string!("E"), EXPORT_RESULTS);
+        let game = add(&menu, ns_string!("Export Game…"), ns_string!("e"), EXPORT_GAME);
+        let results = add(&menu, ns_string!("Export Results…"), ns_string!("E"), EXPORT_RESULTS);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let image = add(ns_string!("Copy Board Image…"), ns_string!("C"), COPY_IMAGE);
-        let file = NSMenuItem::new(mtm);
-        file.setSubmenu(Some(&menu));
-        bar.addItem(&file);
-        Some(Self { target, items: [import, game, results, image] })
+        let image = add(&menu, ns_string!("Copy Board Image…"), ns_string!("C"), COPY_IMAGE);
+        let theme = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Theme"));
+        theme.setAutoenablesItems(false);
+        let themes = Theme::ALL.map(|style| {
+            add(&theme, &NSString::from_str(style.title()), ns_string!(""), THEMES + style as isize)
+        });
+        let font = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Font"));
+        font.setAutoenablesItems(false);
+        let fonts = Font::ALL.map(|f| add(&font, &NSString::from_str(f.title()), ns_string!(""), FONTS + f as isize));
+        for submenu in [theme, font] {
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&submenu.title());
+            item.setSubmenu(Some(&submenu));
+            view.addItem(&item);
+        }
+        view.addItem(&NSMenuItem::separatorItem(mtm));
+        let panels = std::array::from_fn(|i| {
+            // Separators group the window's sides, the study desk's sections, and the board's.
+            if i == MOVES || i == HEADER {
+                view.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            let key = NSString::from_str(&((i + 1) % 10).to_string());
+            add(&view, &NSString::from_str(PANELS[i]), &key, VIEW + i as isize)
+        });
+        for submenu in [menu, view] {
+            let item = NSMenuItem::new(mtm);
+            item.setSubmenu(Some(&submenu));
+            bar.addItem(&item);
+        }
+        Some(Self { target, items: [import, game, results, image], panels, themes, fonts })
     }
 }
 
@@ -471,8 +715,8 @@ pub struct App {
     /// Branch points of the open game whose side lines are folded in the move list.
     folded: HashSet<usize>,
     header_icon: egui::TextureHandle,
-    piece_art: egui::TextureHandle,
     bookcloth: egui::TextureHandle,
+    board_art: BoardArt,
     flipped: bool,
     sounds_enabled: bool,
     placement_sound: Option<Retained<NSSound>>,
@@ -486,6 +730,7 @@ pub struct App {
     promotion: Vec<Move>,
     board_position: Option<(i64, usize)>,
     engine_path: Option<PathBuf>,
+    lc0: Option<PathBuf>,
     analysis: Option<engine::Job>,
     analysis_position: Option<(i64, usize)>,
     /// Engine lines for the current position, sorted by MultiPV rank.
@@ -494,6 +739,7 @@ pub struct App {
     engine_settings_open: bool,
     /// Height of the move list, set by dragging the rule below it.
     moves_height: f32,
+    full_move_tree: bool,
     /// Widths of the library and notebook panels, set by dragging their inner edges.
     library_width: f32,
     notebook_width: f32,
@@ -513,9 +759,16 @@ pub struct App {
     /// Open the newest game when the running import finishes (set by Save to library).
     open_imported: bool,
     exporting: bool,
-    file_menu: Option<FileMenu>,
-    /// Copy Board Image: Some while its dialog is open, holding the preview's rect once Copy has asked for a screenshot.
-    board_image: Option<Option<egui::Rect>>,
+    menu_bar: Option<MenuBar>,
+    font: Font,
+    /// Which of `PANELS` are on screen; View toggles them.
+    shown: [bool; PANELS.len()],
+    /// Copy Board Image: whether its dialog is open.
+    board_image: bool,
+    /// The window's OpenGL context, which Copy Board Image renders with off screen.
+    gl: Option<Arc<eframe::glow::Context>>,
+    /// Copy GIF's encoding, off the UI thread: the file name and the GIF.
+    gif: Option<std::thread::JoinHandle<Result<(String, Vec<u8>), String>>>,
     /// What the board image includes, in the order of `IMAGE_PARTS`.
     image_parts: [bool; 6],
     progress: ImportStats,
@@ -567,22 +820,10 @@ impl App {
             .text_styles
             .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
         ctx.set_style(style);
-        let mut fonts = egui::FontDefinitions::default();
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
-            fonts
-                .font_data
-                .insert("symbols".into(), egui::FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("symbols".into());
-        }
-        // Ubuntu Bold matches egui's Ubuntu Light; the rest of the proportional stack stays as fallback.
-        fonts.font_data.insert("bold".into(), egui::FontData::from_static(include_bytes!("../assets/Ubuntu-Bold.ttf")).into());
-        let fallback = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
-        fonts.families.insert(egui::FontFamily::Name("bold".into()), [vec!["bold".into()], fallback].concat());
-        ctx.set_fonts(fonts);
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let font = defaults.stringForKey(ns_string!("Font")).map(|name| name.to_string());
+        let font = Font::ALL.into_iter().find(|f| Some(f.title()) == font.as_deref()).unwrap_or(Font::Inter);
+        font.apply(ctx);
         let icon = image::load_from_memory_with_format(
             include_bytes!("../assets/header-icon.png"),
             image::ImageFormat::Png,
@@ -597,33 +838,11 @@ impl App {
             ),
             egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
         );
-        let piece_art = image::load_from_memory_with_format(
-            include_bytes!("../assets/stone-pieces.png"),
-            image::ImageFormat::Png,
-        )
-        .expect("embedded chess piece atlas must be a valid PNG")
-        .into_rgba8();
-        debug_assert_eq!(piece_art.dimensions(), (1536, 512));
-        let piece_art = ctx.load_texture(
-            "stone chess pieces",
-            egui::ColorImage::from_rgba_unmultiplied([1536, 512], piece_art.as_raw()),
-            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-        );
-        let bookcloth = image::load_from_memory_with_format(
-            include_bytes!("../assets/bookcloth.png"),
-            image::ImageFormat::Png,
-        )
-        .expect("embedded bookcloth texture must be a valid PNG")
-        .into_luma8();
-        let bookcloth = ctx.load_texture(
-            "board bookcloth",
-            egui::ColorImage::from_gray(
-                [bookcloth.width() as usize, bookcloth.height() as usize],
-                bookcloth.as_raw(),
-            ),
-            egui::TextureOptions::LINEAR_MIRRORED_REPEAT
-                .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-        );
+        let [theme, pieces, board] = [ns_string!("Theme"), ns_string!("PieceSet"), ns_string!("BoardTheme")]
+            .map(|key| defaults.stringForKey(key).map(|name| name.to_string()));
+        let theme = Theme::from_preferences(theme.as_deref(), pieces.as_deref(), board.as_deref());
+        let bookcloth = load_grain(ctx, "board bookcloth", BOOKCLOTH);
+        let board_art = BoardArt::load(ctx, theme, &bookcloth);
         let (requests, events, receive) = library::worker(path.clone(), ctx.clone());
         let mut app = Self {
             board_editor: None,
@@ -663,8 +882,8 @@ impl App {
             scrolled_node: None,
             folded: HashSet::new(),
             header_icon,
-            piece_art,
             bookcloth,
+            board_art,
             flipped: false,
             sounds_enabled: !NSUserDefaults::standardUserDefaults()
                 .boolForKey(ns_string!("MuteBoardSounds")),
@@ -677,6 +896,7 @@ impl App {
             promotion: vec![],
             board_position: None,
             engine_path: engine::discover(),
+            lc0: engine::lc0(),
             analysis: None,
             analysis_position: None,
             lines: vec![],
@@ -684,8 +904,9 @@ impl App {
                 n if n < 1 => 3,
                 n => (n as usize).min(5),
             },
+            full_move_tree: false,
             moves_height: match NSUserDefaults::standardUserDefaults().doubleForKey(ns_string!("MovesHeight")) {
-                h if h < 80.0 => 260.0,
+                h if h < 80.0 => 0.0,
                 h => h as f32,
             },
             library_width: saved_width(ns_string!("LibraryWidth"), 302.0),
@@ -704,8 +925,15 @@ impl App {
             importing: false,
             open_imported: false,
             exporting: false,
-            file_menu: FileMenu::new(&cc.egui_ctx),
-            board_image: None,
+            menu_bar: MenuBar::new(&cc.egui_ctx),
+            font,
+            shown: {
+                let hidden = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("HiddenPanels"));
+                std::array::from_fn(|i| hidden & (1 << i) == 0)
+            },
+            board_image: false,
+            gl: cc.gl.clone(),
+            gif: None,
             image_parts: {
                 let hidden = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("BoardImageHidden"));
                 std::array::from_fn(|i| hidden & (1 << i) == 0)
@@ -1044,14 +1272,9 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     fn import_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        if paths.is_empty() || self.importing {
+        if paths.is_empty() || !self.begin_import() {
             return;
         }
-        self.importing = true;
-        self.import_floor = library::last_id(&self.db).unwrap_or(i64::MAX);
-        self.import_folder = self.filter.folder;
-        self.progress = ImportStats::default();
-        self.cancel = Arc::new(AtomicBool::new(false));
         library::start_import(
             self.path.clone(),
             paths,
@@ -1059,6 +1282,47 @@ impl App {
             ctx.clone(),
             self.cancel.clone(),
         );
+    }
+    /// Marks an import as running; false when one already is.
+    fn begin_import(&mut self) -> bool {
+        if self.importing {
+            return false;
+        }
+        self.importing = true;
+        self.import_floor = library::last_id(&self.db).unwrap_or(i64::MAX);
+        self.import_folder = self.filter.folder;
+        self.progress = ImportStats::default();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        true
+    }
+    /// Downloads a lichess game off the UI thread, imports it, and opens it.
+    fn import_lichess(&mut self, id: String, ctx: &egui::Context) {
+        if !self.begin_import() {
+            return;
+        }
+        self.open_imported = true;
+        self.status = ("Downloading the game from lichess…".into(), Instant::now());
+        let (db, events, ctx, cancel) = (self.path.clone(), self.events.clone(), ctx.clone(), self.cancel.clone());
+        std::thread::spawn(move || {
+            let path = std::env::temp_dir().join("chesslib-lichess.pgn");
+            // curl ships with macOS, so no HTTP library is needed; the id is checked alphanumeric, so the URL is safe.
+            let fetched = std::process::Command::new("curl")
+                .args(["-fsSL", "--max-time", "20", "-o"])
+                .arg(&path)
+                .arg(format!("https://lichess.org/game/export/{id}"))
+                .output();
+            match fetched {
+                Ok(out) if out.status.success() => library::start_import(db, vec![path], events, ctx, cancel),
+                result => {
+                    let why = match result {
+                        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                        Err(e) => e.to_string(),
+                    };
+                    let _ = events.send(Event::Imported(Err(anyhow::anyhow!("could not download lichess game {id} ({why})"))));
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
     fn choose_import(&mut self, ctx: &egui::Context) {
         if self.importing {
@@ -1213,37 +1477,6 @@ impl App {
     }
     fn library_filters(&mut self, ui: &mut egui::Ui, folders: &[library::Folder]) {
         ui.set_width(280.0);
-        ui.label(RichText::new("PGN file").small().color(MUTED));
-        let sources = self.page.as_ref().map(|p| p.sources.clone()).unwrap_or_default();
-        let source = if self.filter.source.is_empty() { "All PGN files" } else { &self.filter.source };
-        let source = egui::Button::new(source)
-            .right_text(egui::containers::menu::SubMenuButton::RIGHT_ARROW)
-            .truncate();
-        let mut changed = false;
-        egui::containers::menu::SubMenuButton::from_button(source).ui(ui, |ui| {
-            ui.set_width(224.0);
-            if ui.selectable_label(self.filter.source.is_empty(), "All PGN files").clicked() {
-                changed = !self.filter.source.is_empty();
-                self.filter.source.clear();
-                ui.close();
-            }
-            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                for (source, count) in sources {
-                    if ui.add(
-                        egui::Button::selectable(self.filter.source == source, format!("{source} · {count}")).truncate()
-                    ).on_hover_text(&source).clicked() {
-                        changed |= self.filter.source != source;
-                        self.filter.source = source;
-                        ui.close();
-                    }
-                }
-            });
-        });
-        if changed {
-            self.refresh(true);
-        }
-
-        ui.separator();
         self.folder_tree(ui, folders);
         if ui.should_close() {
             return;
@@ -1284,26 +1517,29 @@ impl App {
             .exact_width(self.library_width)
             .resizable(true)
             .show_separator_line(true)
-            .frame(egui::Frame::new().fill(LIBRARY_PAPER).inner_margin(14))
+            .frame(egui::Frame::new().fill(LIBRARY_DESK).inner_margin(egui::Margin::symmetric(20, 24)))
             .show(ctx, |ui| {
                 let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-                ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(7.0, 14.0);
                 ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
                 {
                     let visuals = ui.visuals_mut();
                     visuals.widgets.noninteractive.bg_stroke.color = LIBRARY_RULE;
                     visuals.widgets.inactive.bg_stroke.color = LIBRARY_RULE;
-                    visuals.widgets.inactive.weak_bg_fill = LIBRARY_PAPER;
-                    visuals.extreme_bg_color = Color32::from_rgb(255, 253, 247);
+                    visuals.widgets.inactive.weak_bg_fill = LIBRARY_FIELD;
+                    visuals.extreme_bg_color = LIBRARY_FIELD;
                 }
+                ui.label(RichText::new("YOUR LIBRARY").font(desk_bold(12.0)).extra_letter_spacing(1.1).color(MUTED));
                 let (total, all, more) = self.page.as_ref().map(|p| (p.total, p.all, p.more)).unwrap_or_default();
                 let folders = self.page.as_ref().map(|p| p.folders.clone()).unwrap_or_default();
                 let pending = self.searching || self.search_due.is_some();
                 ui.horizontal(|ui| {
                     let listing_events = self.event_list.is_some();
-                    ui.label(RichText::new(if listing_events { "Events" } else { "Games" }).size(20.0));
+                    ui.label(RichText::new(if listing_events { "Events" } else { "Games" }).font(desk_bold(21.0)));
                     if self.page.is_some() && !listing_events {
-                        ui.label(RichText::new(total.to_string()).small().color(MUTED))
+                        egui::Frame::new().fill(Color32::from_rgb(215, 205, 186)).corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| ui.label(RichText::new(total.to_string()).font(desk_bold(13.0)))).response
                             .on_hover_text(format!("{all} games in the library"));
                     }
                     if pending {
@@ -1313,6 +1549,22 @@ impl App {
                         let (button, _) = egui::containers::menu::MenuButton::from_button(
                             egui::Button::new(RichText::new("⋯").size(19.0)).frame(false),
                         ).ui(ui, |ui| {
+                            if ui.button(if listing_events { "Back to games" } else { "Browse events" }).clicked() {
+                                if listing_events {
+                                    self.event_list = None;
+                                } else {
+                                    match library::events(&self.db) {
+                                        Ok(events) => self.event_list = Some((String::new(), events)),
+                                        Err(e) => self.error = Some(format!("Could not list events: {e}")),
+                                    }
+                                }
+                                ui.close();
+                            }
+                            egui::containers::menu::SubMenuButton::new("Folders and tags")
+                                .config(egui::containers::menu::MenuConfig::new()
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+                                .ui(ui, |ui| self.library_filters(ui, &folders));
+                            ui.separator();
                             let button = ui
                                 .add_enabled(!self.importing && !self.exporting, egui::Button::new("Library folder…"))
                                 .on_hover_text(self.path.display().to_string());
@@ -1336,63 +1588,40 @@ impl App {
                     });
                 });
 
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 28.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let menu = egui::containers::menu::MenuButton::from_button(
-                            egui::Button::new("Filters").frame(false),
-                        ).config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
-                        menu.ui(ui, |ui| self.library_filters(ui, &folders));
-                        let (query, hint) = match &mut self.event_list {
-                            Some((query, _)) => (query, "Search events…"),
-                            None => (&mut self.filter.query, "Search players, events, notes…"),
-                        };
-                        let response = ui.add(egui::TextEdit::singleline(query)
-                            .id_salt(hint)
-                            .hint_text(hint)
-                            .desired_width(ui.available_width())
-                            .margin(egui::Margin::symmetric(7, 4)));
-                        if response.changed() && self.event_list.is_none() {
-                            self.search_due = Some(Instant::now());
-                        }
-                    },
-                );
+                ui.add_space(3.0);
+                let (query, events) = match &mut self.event_list {
+                    Some((query, _)) => (query, true),
+                    None => (&mut self.filter.query, false),
+                };
+                if library_search(ui, query, events).changed() && !events {
+                    self.search_due = Some(Instant::now());
+                }
 
+                let tab_width = ui.available_width() / 2.0;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     let listing = self.event_list.is_some();
-                    if library_tab(ui, "All games", !self.filter.starred && !listing).clicked() {
+                    if library_tab(ui, tab_width, false, !self.filter.starred && !listing).clicked() {
                         self.filter.starred = false;
                         self.filter.folder = None;
                         self.filter.tag = None;
                         self.event_list = None;
                         self.refresh(true);
                     }
-                    if library_tab(ui, "Favourites", self.filter.starred && !listing).clicked() {
+                    if library_tab(ui, tab_width, true, self.filter.starred && !listing).clicked() {
                         self.filter.starred = true;
                         self.event_list = None;
                         self.refresh(true);
                     }
-                    if library_tab(ui, "Events", listing).clicked() {
-                        self.event_list = if listing {
-                            None
-                        } else {
-                            match library::events(&self.db) {
-                                Ok(events) => Some((String::new(), events)),
-                                Err(e) => {
-                                    self.error = Some(format!("Could not list events: {e}"));
-                                    None
-                                }
-                            }
-                        };
-                    }
                 });
-                ui.separator();
 
                 if self.event_list.is_none() {
+                    let sources = self.page.as_ref().map(|p| p.sources.as_slice()).unwrap_or_default();
+                    if library_source(ui, &mut self.filter.source, sources) {
+                        self.refresh(true);
+                    }
                     let folder = self.filter.folder.and_then(|id| folders.iter().find(|f| f.id == id));
-                    if folder.is_some() || self.filter.tag.is_some() || self.filter.event.is_some() || !self.filter.source.is_empty() {
+                    if folder.is_some() || self.filter.tag.is_some() || self.filter.event.is_some() {
                         let mut changed = false;
                         ui.horizontal_wrapped(|ui| {
                             if let Some(folder) = folder
@@ -1405,12 +1634,6 @@ impl App {
                                 && library_filter_chip(ui, "Tag", tag)
                             {
                                 self.filter.tag = None;
-                                changed = true;
-                            }
-                            if !self.filter.source.is_empty()
-                                && library_filter_chip(ui, "PGN", &self.filter.source)
-                            {
-                                self.filter.source.clear();
                                 changed = true;
                             }
                             if let Some(event) = &self.filter.event
@@ -1471,7 +1694,7 @@ impl App {
                     .id_salt(list)
                     .max_height(ui.available_height() - if paginated { 34.0 } else { 0.0 })
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.spacing_mut().item_spacing.y = 9.0;
                         if rows.is_empty() && !self.searching {
                             ui.add_space(24.0);
                             ui.label(if self.page.as_ref().is_some_and(|p| p.all > 0) {
@@ -1570,7 +1793,7 @@ impl App {
         // Drop any library game still loading so it cannot replace the new game.
         self.load_seq += 1;
         self.loading = false;
-        let computer = format!("Stockfish level {}", settings.level);
+        let computer = format!("{} {}", settings.opponent(), settings.strength().to_lowercase());
         let mut game = Game::default();
         game.tags = vec![
             ("Event".into(), "Play vs computer".into()),
@@ -1659,7 +1882,7 @@ impl App {
             ui.horizontal_top(|ui| {
                 let cell = 46.0;
                 let (board, _) = ui.allocate_exact_size(Vec2::splat(cell * 8.0 + 28.0), egui::Sense::hover());
-                material(ui.painter(), &self.bookcloth, board, CLOTH, 150.0);
+                material(ui.painter(), &self.bookcloth, board, self.board_art.theme.frame(), 150.0);
                 let origin = board.min + Vec2::splat(14.0);
                 for row in 0..8 {
                     for col in 0..8 {
@@ -1681,7 +1904,7 @@ impl App {
                     }
                 }
                 let squares = egui::Rect::from_min_size(origin, Vec2::splat(cell * 8.0));
-                mini_board(ui.painter(), &self.bookcloth, &self.piece_art, squares, &editor.setup.board, self.flipped);
+                mini_board(ui.painter(), &self.board_art, squares, &editor.setup.board, self.flipped);
                 ui.vertical(|ui| {
                     ui.set_width(280.0);
                     for color in [Color::White, Color::Black] {
@@ -1691,7 +1914,7 @@ impl App {
                             for role in [Role::King, Role::Queen, Role::Rook, Role::Bishop, Role::Knight, Role::Pawn] {
                                 let piece = Piece { color, role };
                                 let label = format!("{color:?} {role:?}");
-                                let image = egui::Image::new((self.piece_art.id(), Vec2::splat(30.0))).uv(piece_uv(piece));
+                                let image = egui::Image::new((self.board_art.pieces.id(), Vec2::splat(30.0))).uv(piece_uv(piece));
                                 let response = ui.add(egui::Button::image(image).min_size(Vec2::splat(42.0)).selected(editor.piece == Some(piece)));
                                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
                                 if response.on_hover_text(label).clicked() { editor.piece = Some(piece); }
@@ -1801,7 +2024,7 @@ impl App {
         self.load_seq += 1;
         self.loading = false;
         let stash = (self.loaded.take(), self.replay.take(), self.current);
-        let settings = PlaySettings { human: Color::White, level: 0, show_evaluation: false };
+        let settings = PlaySettings { human: Color::White, level: 0, maia: false, rating: 1500, show_evaluation: false };
         self.play = Some(Play { settings, job: None, error: None, stash, train: Some(Train { puzzles, index: 0, revealed: false }), practice: None });
         self.show_puzzle(0);
     }
@@ -1942,7 +2165,8 @@ impl App {
         let color = self.practice_color();
         let Some(book) = self.replay.take() else { return };
         let notes = self.loaded.as_ref().map(|l| l.notes.clone()).unwrap_or_default();
-        let practice = Practice::new((student, name.clone()), color, book, notes, record, most_missed);
+        let random = NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("PracticeRandom"));
+        let practice = Practice::new((student, name.clone()), color, book, notes, record, most_missed, random);
         if practice.todo.is_empty() {
             let side = if color == Color::White { "White" } else { "Black" };
             self.error = Some(if practice.lines.is_empty() {
@@ -1966,7 +2190,7 @@ impl App {
         ];
         self.show_scratch(game, practice.book.nodes[0].position.as_ref());
         self.flipped = color == Color::Black;
-        let settings = PlaySettings { human: color, level: 0, show_evaluation: false };
+        let settings = PlaySettings { human: color, level: 0, maia: false, rating: 1500, show_evaluation: false };
         self.play = Some(Play { settings, job: None, error: None, stash, train: None, practice: Some(practice) });
     }
 
@@ -2019,13 +2243,20 @@ impl App {
         let (lines, found, missed) = p.score;
         let (all, new, due, fix) = practice::tally(&p.cards, &p.record, practice::now());
         ui.add_space(6.0);
+        let mut shuffle = false;
         let show = notebook_card()
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                practice_header(ui, &self.piece_art, &p.student.1);
+                practice_header(ui, &self.board_art.pieces, &p.student.1);
                 ui.horizontal(|ui| {
                     PracticeIcon::Target.show(ui, 18.0, MUTED);
-                    ui.add(egui::Label::new(format!("Playing {side} · {remaining} of {total} lines to go")).wrap());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle = ui.selectable_label(p.random, "Random");
+                        shuffle = keyed(toggle, egui::Modifiers::NONE, egui::Key::R, "Pick each next line at random instead of by schedule");
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(format!("Playing {side} · {remaining} of {total} lines to go")).wrap());
+                        });
+                    });
                 });
                 practice_progress(ui, remaining, total);
                 ui.add_space(3.0);
@@ -2072,6 +2303,10 @@ impl App {
                 p.show_move(db, game, board, at, Instant::now())
             });
         }
+        if shuffle && let Some(p) = self.play.as_mut().and_then(|p| p.practice.as_mut()) {
+            p.random = !p.random;
+            NSUserDefaults::standardUserDefaults().setBool_forKey(p.random, ns_string!("PracticeRandom"));
+        }
     }
 
     /// Flips the board and remembers it with the game.
@@ -2109,43 +2344,49 @@ impl App {
             }
         }
         let human = play.settings.human;
-        // Stockfish already answered here (a step forward, or the player repeated a move), so go on to its answer.
+        // The computer already answered here (a step forward, or the player repeated a move), so go on to its answer.
         if replay.nodes[self.current].position.as_ref().is_some_and(|p| p.turn() != human)
             && let Some(next) = replay.next(self.current)
         {
             self.current = next;
         }
-        section(ui, "Play vs Stockfish", &format!("Level {}", play.settings.level));
+        let opponent = play.settings.opponent();
+        section(ui, format!("Play vs {opponent}"), &play.settings.strength());
         let Some(position) = replay.nodes[self.current].position.clone() else { return };
         let over = position.outcome().known();
-        if let Some(path) = &self.engine_path {
-            if over.is_none()
-                && position.turn() != human
-                && replay.nodes[self.current].children.is_empty()
-                && play.job.is_none()
-                && play.error.is_none()
-            {
-                play.job = Some((self.current, engine::start_move(path.clone(), position.clone(), play.settings.level, ctx.clone())));
-            }
-            if play.settings.show_evaluation && over.is_none() && self.analysis.is_none() && self.analysis_error.is_none() {
-                self.analysis = Some(engine::start(path.clone(), position.clone(), true, 1, ctx.clone()));
-            }
+        if let Some(path) = if play.settings.maia { &self.lc0 } else { &self.engine_path }
+            && over.is_none()
+            && position.turn() != human
+            && replay.nodes[self.current].children.is_empty()
+            && play.job.is_none()
+            && play.error.is_none()
+        {
+            let maia = play.settings.maia.then_some(play.settings.rating);
+            play.job = Some((self.current, engine::start_move(path.clone(), position.clone(), play.settings.level, maia, ctx.clone())));
+        }
+        if let Some(path) = &self.engine_path
+            && play.settings.show_evaluation
+            && over.is_none()
+            && self.analysis.is_none()
+            && self.analysis_error.is_none()
+        {
+            self.analysis = Some(engine::start(path.clone(), position.clone(), true, 1, ctx.clone()));
         }
         if let Some(outcome) = over {
             ui.label(RichText::new(match outcome.winner() {
-                Some(winner) if winner == human => "Checkmate — you win",
-                Some(_) => "Checkmate — Stockfish wins",
-                None => "Draw",
+                Some(winner) if winner == human => "Checkmate — you win".to_string(),
+                Some(_) => format!("Checkmate — {opponent} wins"),
+                None => "Draw".to_string(),
             }).strong());
         } else if play.job.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Stockfish is thinking…");
+                ui.label(format!("{opponent} is thinking…"));
             });
         } else if position.turn() == human {
             ui.label(RichText::new("Your move").strong());
         } else if play.error.is_none() {
-            ui.label("Stockfish to move.");
+            ui.label(format!("{opponent} to move."));
         }
         if let Some(error) = play.error.clone() {
             ui.colored_label(Color32::DARK_RED, error);
@@ -2257,6 +2498,13 @@ impl App {
         }
     }
 
+    /// Keeps analysis and game review running while the Stockfish panel is off screen.
+    fn background_engine(&mut self, ctx: &egui::Context) {
+        self.poll_study_engine();
+        let position = self.replay.as_ref().and_then(|r| r.nodes[self.current].position.clone());
+        self.start_continuous_analysis(ctx, position);
+    }
+
     fn start_continuous_analysis(
         &mut self,
         ctx: &egui::Context,
@@ -2291,27 +2539,56 @@ impl App {
         ui.add_space(6.0);
         ui.separator();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.spacing_mut().button_padding = Vec2::new(6.0, 5.0);
-            ui.label(RichText::new("Stockfish").strong());
-            if ui.add_enabled(self.engine_path.is_some(), |ui: &mut egui::Ui| analysis_toggle(ui, &mut self.continuous))
-                .on_hover_text("Continuous analysis · L")
-                .changed()
+            let (mark, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+            ui.painter().circle_filled(mark.center(), 7.0, GREEN);
+            ui.painter().text(mark.center(), egui::Align2::CENTER_CENTER, "S", desk_bold(9.0), LIBRARY_FIELD);
+            ui.label(RichText::new("Stockfish").font(desk_bold(14.0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let before = self.engine_lines;
+                let menu = ui.menu_button(format!("{} {} ⌄", before, if before == 1 { "line" } else { "lines" }), |ui| {
+                    for n in 1..=5 {
+                        if ui.selectable_value(&mut self.engine_lines, n, format!("{n} {}", if n == 1 { "line" } else { "lines" })).clicked() {
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Stockfish settings…").clicked() {
+                        self.engine_settings_open = true;
+                        ui.close();
+                    }
+                });
+                if shortcut_pressed(&menu.response, &egui::KeyboardShortcut::new(CMD, egui::Key::Comma)) {
+                    self.engine_settings_open = true;
+                }
+                if before != self.engine_lines {
+                    self.apply_engine_line_count();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            let continuous = ui.scope(|ui| {
+                let widgets = &mut ui.visuals_mut().widgets;
+                for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+                    state.corner_radius = egui::CornerRadius::same(2);
+                    if self.continuous {
+                        state.bg_fill = GREEN;
+                        state.fg_stroke = egui::Stroke::new(1.8_f32, LIBRARY_FIELD);
+                    }
+                }
+                let label = RichText::new("Continuous").size(12.5).color(INK);
+                ui.add_enabled(self.engine_path.is_some(), egui::Checkbox::new(&mut self.continuous, label))
+            }).inner;
+            if continuous.on_hover_text("Continuous analysis · L").changed()
             {
                 self.analysis = None;
                 self.lines.clear();
                 self.analysis_error = None;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let settings = ui.button("⚙");
-                settings.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Stockfish settings"));
-                if keyed(settings, CMD, egui::Key::Comma, "Stockfish settings") {
-                    self.engine_settings_open = true;
-                }
                 if keyed(
                     ui.add_enabled(available && self.review_job.is_none(), egui::Button::new("Analyze 3 s")),
-                    CMD,
-                    egui::Key::R,
+                    egui::Modifiers::NONE,
+                    egui::Key::A,
                     "Analyze this position once for three seconds",
                 ) {
                     self.continuous = false;
@@ -2363,7 +2640,8 @@ impl App {
         if !self.lines.is_empty() {
             egui::Grid::new("engine-lines").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for line in &self.lines {
-                    ui.label(RichText::new(&line.score).strong())
+                    let color = if weak_line(&self.lines, line) { BLUNDER } else { GREEN };
+                    ui.label(RichText::new(&line.score).strong().color(color))
                         .on_hover_text("Positive favours White; negative favours Black.");
                     ui.add(egui::Label::new(&line.line).truncate());
                     ui.end_row();
@@ -2394,8 +2672,7 @@ impl App {
         Some((review.quality, move_destination(played), suggested))
     }
 
-    /// Lays out and paints the board image as Copy Board Image previews and copies it: the current position on a
-    /// bookcloth cover, with the `parts` chosen. None without a board.
+    /// Paints the current position for Copy Board Image, using the active theme and selected parts.
     fn board_image(&self, ui: &mut egui::Ui, parts: [bool; 6]) -> Option<egui::Rect> {
         const SIDE: f32 = 400.0;
         let [coordinates, last_move, drawings, review, evaluation, caption] = parts;
@@ -2415,7 +2692,7 @@ impl App {
         let top = if caption.is_some() { 28.0 } else { 0.0 };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(left + SIDE + 2.0 * bind, top + SIDE + 2.0 * bind), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        material(&painter, &self.bookcloth, rect, CLOTH, 150.0);
+        material(&painter, &self.bookcloth, rect, self.board_art.theme.frame(), 150.0);
         let origin = rect.min + Vec2::new(left + bind, top + bind);
         painter.rect_stroke(egui::Rect::from_min_size(origin, Vec2::splat(SIDE)), 0, egui::Stroke::new(3.0_f32, CLOTH_SHADOW), egui::StrokeKind::Outside);
         if let Some(text) = caption {
@@ -2443,10 +2720,9 @@ impl App {
             let min = origin + Vec2::new(col as f32 * cell, row as f32 * cell);
             let square_rect = egui::Rect::from_min_size(min, Vec2::splat(cell));
             let changed = previous.is_some_and(|p| p.board().piece_at(square) != pos.board().piece_at(square));
-            let cloth_uv = egui::Rect::from_min_size(egui::pos2(col as f32 * 0.5, row as f32 * 0.5), Vec2::splat(0.5));
-            painter.image(self.bookcloth.id(), square_rect, cloth_uv, square_tint((row + col) % 2 == 0, changed));
+            self.board_art.paint_square(&painter, square_rect, [col, row], changed, false);
             if let Some(piece) = pos.board().piece_at(square) {
-                painter.image(self.piece_art.id(), square_rect, piece_uv(piece), Color32::WHITE);
+                painter.image(self.board_art.pieces.id(), square_rect, piece_uv(piece), Color32::WHITE);
             }
             if coordinates && col == 0 { painter.text(min - Vec2::new(bind / 2.0 + 1.5, -cell / 2.0), egui::Align2::CENTER_CENTER, (rank + 1).to_string(), egui::FontId::proportional(11.0), coordinate); }
             if coordinates && row == 7 { painter.text(min + Vec2::new(cell / 2.0, cell + bind / 2.0 + 1.5), egui::Align2::CENTER_CENTER, ((b'a' + file as u8) as char).to_string(), egui::FontId::proportional(11.0), coordinate); }
@@ -2470,27 +2746,15 @@ impl App {
         Some(rect)
     }
 
-    /// File ▸ Copy Board Image…: a preview with what to include. Copy screenshots the preview, so the clipboard gets
-    /// exactly what it shows, at the screen's resolution.
+    /// File ▸ Copy Board Image…: a preview with what to include. Copy renders the preview off screen at twice the
+    /// screen's resolution, so the clipboard gets exactly what it shows, sharper than a screenshot could be.
+    /// Copy GIF renders every position of the main line the same way and animates them.
     fn board_image_dialog(&mut self, ctx: &egui::Context) {
-        let Some(capture) = self.board_image else { return };
-        if let Some(preview) = capture {
-            ctx.request_repaint();
-            let shot = ctx.input(|i| i.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            }));
-            if let Some(image) = shot {
-                let ppp = ctx.pixels_per_point();
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(image.width() as f32, image.height() as f32) / ppp);
-                ctx.copy_image(image.region(&preview.intersect(screen), Some(ppp)));
-                self.board_image = None;
-                self.status = ("Board image copied to the clipboard.".into(), Instant::now());
-                return;
-            }
+        if !self.board_image {
+            return;
         }
         let mut parts = self.image_parts;
-        let (mut copy, mut close, mut preview) = (false, false, None);
+        let (mut copy, mut gif, mut close, mut preview) = (false, false, false, None);
         let modal = egui::Modal::new(egui::Id::new("board-image")).show(ctx, |ui| {
             ui.heading("Copy board image");
             ui.add_space(8.0);
@@ -2507,6 +2771,8 @@ impl App {
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 copy = ui.add(egui::Button::new(RichText::new("Copy").color(Color32::WHITE)).fill(GREEN)).clicked();
+                gif = ui.add_enabled(self.gif.is_none(), egui::Button::new("Copy GIF"))
+                    .on_hover_text("Every move of the main line, a second each").clicked();
                 close = ui.button("Cancel").clicked();
             });
         });
@@ -2515,12 +2781,108 @@ impl App {
             let hidden = parts.iter().enumerate().filter(|(_, on)| !**on).map(|(i, _)| 1 << i).sum();
             NSUserDefaults::standardUserDefaults().setInteger_forKey(hidden, ns_string!("BoardImageHidden"));
         }
-        if copy && let Some(rect) = preview {
-            self.board_image = Some(Some(rect));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        if copy && preview.is_some() {
+            self.board_image = false;
+            match self.render_board_images(ctx, parts, 2.0 * ctx.pixels_per_point(), &[self.current]) {
+                Ok(mut images) => {
+                    ctx.copy_image(images.remove(0));
+                    self.status = ("Board image copied to the clipboard.".into(), Instant::now());
+                }
+                Err(e) => self.error = Some(format!("Could not copy the board image: {e}")),
+            }
+        } else if gif && let Some(replay) = self.replay.as_ref().filter(|_| preview.is_some()) {
+            self.board_image = false;
+            let mut line = vec![0];
+            while let Some(&child) = replay.nodes[*line.last().unwrap()].children.first() {
+                line.push(child);
+            }
+            // Live engine lines belong to the position on the board alone, so every frame uses the saved review.
+            let lines = std::mem::take(&mut self.lines);
+            let frames = self.render_board_images(ctx, parts, 2.0, &line);
+            self.lines = lines;
+            match frames {
+                Ok(frames) => {
+                    let name = format!("{}.gif", self.game_title().filter(|t| !t.is_empty()).unwrap_or("Game".into()).replace(['/', ':'], "-"));
+                    let ctx = ctx.clone();
+                    self.status = (format!("Making a GIF of {} positions…", frames.len()), Instant::now());
+                    self.gif = Some(std::thread::spawn(move || {
+                        let mut delays = vec![100; frames.len()];
+                        *delays.last_mut().unwrap() = 300;
+                        let gif = encode_gif(&frames, &delays).map_err(|e| e.to_string());
+                        ctx.request_repaint();
+                        gif.map(|gif| (name, gif))
+                    }));
+                }
+                Err(e) => self.error = Some(format!("Could not make the GIF: {e}")),
+            }
         } else if close || modal.should_close() {
-            self.board_image = None;
+            self.board_image = false;
         }
+    }
+
+    /// Paints the board image of each of `nodes` into an off-screen framebuffer at `scale` pixels per point.
+    fn render_board_images(&mut self, ctx: &egui::Context, parts: [bool; 6], scale: f32, nodes: &[usize]) -> Result<Vec<egui::ColorImage>, String> {
+        let gl = self.gl.clone().ok_or("OpenGL is not available")?;
+        let off = egui::Context::default();
+        off.set_fonts(ctx.fonts(|f| f.definitions().clone()));
+        off.set_style(ctx.style());
+        // Textures belong to the context that loaded them, so the art is loaded again for the off-screen one.
+        let theme = self.board_art.theme;
+        let bookcloth = std::mem::replace(&mut self.bookcloth, load_grain(&off, "board bookcloth", BOOKCLOTH));
+        let art = std::mem::replace(&mut self.board_art, BoardArt::load(&off, theme, &self.bookcloth));
+        let current = self.current;
+        let mut painter = eframe::egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| e.to_string());
+        let images = match &mut painter {
+            Ok(painter) => nodes.iter().map(|&node| {
+                self.current = node;
+                self.render_frame(&off, painter, parts, scale)
+            }).collect(),
+            Err(e) => Err(e.clone()),
+        };
+        if let Ok(painter) = &mut painter {
+            painter.destroy();
+        }
+        (self.current, self.bookcloth, self.board_art) = (current, bookcloth, art);
+        images
+    }
+
+    /// One board image, painted by `off` (which owns the art's textures) through `painter`.
+    fn render_frame(&self, off: &egui::Context, painter: &mut eframe::egui_glow::Painter, parts: [bool; 6], scale: f32) -> Result<egui::ColorImage, String> {
+        use eframe::glow::{self, HasContext};
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+        let mut rect = None;
+        let out = off.run(input, |off| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(off, |ui| rect = self.board_image(ui, parts));
+        });
+        let rect = rect.ok_or("there is no position to show")?;
+        let ppp = out.pixels_per_point;
+        let primitives = off.tessellate(out.shapes, ppp);
+        let size = [(rect.max.x * ppp).ceil() as u32, (rect.max.y * ppp).ceil() as u32];
+        let gl = painter.gl().clone();
+        // SAFETY: eframe keeps the window's context current during update; the default framebuffer is rebound after.
+        let image = unsafe {
+            let texture = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size[0] as i32, size[1] as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            let framebuffer = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+            painter.clear(size, [0.0; 4]);
+            painter.paint_and_update_textures(size, ppp, &primitives, &out.textures_delta);
+            let image = painter.read_screen_rgba(size);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(framebuffer);
+            gl.delete_texture(texture);
+            image
+        };
+        Ok(image.region(&rect, Some(ppp)))
+    }
+
+    fn apply_engine_line_count(&mut self) {
+        NSUserDefaults::standardUserDefaults().setInteger_forKey(self.engine_lines as _, ns_string!("EngineLines"));
+        self.analysis = None;
+        self.lines.clear();
     }
 
     fn engine_settings(&mut self, ctx: &egui::Context) {
@@ -2542,10 +2904,7 @@ impl App {
                     .response
                     .on_hover_text("How many candidate moves Stockfish calculates and shows as arrows");
                 if self.engine_lines != before {
-                    NSUserDefaults::standardUserDefaults()
-                        .setInteger_forKey(self.engine_lines as _, ns_string!("EngineLines"));
-                    self.analysis = None;
-                    self.lines.clear();
+                    self.apply_engine_line_count();
                 }
             });
             section(ui, "Engine settings", "");
@@ -2577,20 +2936,26 @@ impl App {
 
     fn review_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(6.0);
-        notebook_card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(RichText::new("Game review").font(desk_bold(21.0)));
-            ui.label(
-                RichText::new("Main line · 0.5 s per move")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            self.review_content(ui, ctx);
-        });
+        ui.separator();
+        let heading = ui.add(egui::Button::new(RichText::new("Game review").size(12.0).color(MUTED))
+            .right_text(RichText::new("Main line · 0.5 s/move").size(11.5).color(MUTED))
+            .min_size(Vec2::new(ui.available_width(), 24.0)).frame(false));
+        let id = ui.make_persistent_id(("review expanded", self.loaded.as_ref().map(|g| g.id)));
+        let has_report = self.loaded.as_ref().is_some_and(|l| l.game.review.is_some());
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(has_report);
+        let shortcut = egui::KeyboardShortcut::new(CMD_SHIFT, egui::Key::R);
+        let run = self.loaded.is_some() && !self.loading && self.engine_path.is_some()
+            && self.review_job.is_none() && shortcut_pressed(&heading, &shortcut);
+        if heading.on_hover_text("Show or hide the game review").clicked() || run {
+            expanded = run || !expanded;
+            ui.data_mut(|d| d.insert_temp(id, expanded));
+        }
+        if expanded || self.review_job.is_some() || self.review_error.is_some() {
+            self.review_content(ui, ctx, run);
+        }
     }
 
-    fn review_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn review_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, run: bool) {
         if self.review_job.is_some() {
             let (done, total) = self.review_progress;
             ui.add(
@@ -2603,19 +2968,14 @@ impl App {
                 self.review_error =
                     Some("Review stopped. Any previous completed report is kept.".into());
             }
-        } else if keyed(
-            ui.add_enabled(
-                self.loaded.is_some() && !self.loading && self.engine_path.is_some(),
-                egui::Button::new(RichText::new("Analyze whole game").font(desk_bold(14.0)))
-                    .min_size(Vec2::new(ui.available_width(), 36.0))
-                    .fill(DESK_ACTION_FILL)
-                    .stroke(egui::Stroke::new(1.0_f32, DESK_ACTION_STROKE))
-                    .corner_radius(10),
-            ),
-            CMD_SHIFT,
-            egui::Key::R,
-            "",
-        ) {
+        } else if ui.add_enabled(
+            self.loaded.is_some() && !self.loading && self.engine_path.is_some(),
+            egui::Button::new(RichText::new("Analyze whole game").font(desk_bold(14.0)))
+                .min_size(Vec2::new(ui.available_width(), 36.0))
+                .fill(DESK_ACTION_FILL)
+                .stroke(egui::Stroke::new(1.0_f32, DESK_ACTION_STROKE))
+                .corner_radius(10),
+        ).on_hover_text("⌘⇧R").clicked() || run {
             self.analysis = None;
             self.review_error = None;
             match self.loaded.as_ref().unwrap().game.mainline_positions() {
@@ -2699,9 +3059,9 @@ impl App {
                             self.leave_play_button(ui, Some(GREEN));
                         } else {
                             if ui
-                                .add_enabled(self.engine_path.is_some(), egui::Button::new("Play vs computer").fill(GREEN))
+                                .add_enabled(self.engine_path.is_some() || self.lc0.is_some(), egui::Button::new("Play vs computer").fill(GREEN))
                                 .on_hover_text("P")
-                                .on_disabled_hover_text("Choose a Stockfish executable to play")
+                                .on_disabled_hover_text("Choose a Stockfish executable, or install lc0 for Maia, to play")
                                 .clicked()
                             {
                                 self.play_setup = Some(NEW_PLAY);
@@ -2736,7 +3096,7 @@ impl App {
                     }
                 });
             });
-        if self.play.is_none() {
+        if self.play.is_none() && self.shown[LIBRARY] {
             self.sidebar(ctx);
         }
     }
@@ -2761,22 +3121,27 @@ impl App {
     }
 
     fn notebook(&mut self, ctx: &egui::Context, fullscreen: bool) {
-        let cloth = self.bookcloth.clone();
         drag_panel_width(ctx, "notebook", false, &mut self.notebook_width, 260.0..=720.0, ns_string!("NotebookWidth"));
         egui::SidePanel::right("notebook")
             .exact_width(self.notebook_width)
             .resizable(true)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(PAPER).inner_margin(16))
+            .show_separator_line(true)
+            .frame(egui::Frame::new().fill(STUDY_PAPER).inner_margin(egui::Margin::symmetric(20, 18)))
             .show(ctx, |ui| {
                 let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-                // The study notebook: a lighter paper page with a gutter shadow.
-                let rect = ui.max_rect().expand(16.0);
-                material(ui.painter(), &cloth, rect, Color32::from_rgb(252, 244, 232), 300.0);
-                top_shadow(ui.painter(), rect, 8);
-                for (i, alpha) in [80u8, 40, 20, 8].into_iter().enumerate() {
-                    ui.painter().vline(rect.left() + 0.5 + i as f32, rect.y_range(), egui::Stroke::new(1.0_f32, Color32::from_black_alpha(alpha)));
-                }
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+                ui.spacing_mut().button_padding = Vec2::new(9.0, 5.0);
+                let visuals = ui.visuals_mut();
+                visuals.extreme_bg_color = LIBRARY_FIELD;
+                visuals.widgets.noninteractive.bg_stroke.color = LIBRARY_RULE;
+                visuals.widgets.inactive.weak_bg_fill = LIBRARY_FIELD;
+                visuals.widgets.inactive.bg_stroke.color = LIBRARY_RULE;
+                // Leave room for the study controls until the reader chooses a sheet height.
+                let auto_height = (ui.available_height() - 118.0
+                    - if self.shown[NOTES] { 160.0 } else { 0.0 }
+                    - if self.shown[STOCKFISH] { 95.0 } else { 0.0 }
+                    - if self.shown[REVIEW] { 35.0 } else { 0.0 }).max(120.0);
+                let mut moves_height = if self.moves_height > 0.0 { self.moves_height } else { auto_height };
                 let practising = self.practising();
                 let scroll = egui::ScrollArea::vertical();
                 // Each practice session opens at the top, even if the study desk was scrolled.
@@ -2798,8 +3163,41 @@ impl App {
                             self.play_panel(ui, ctx);
                             ui.add_space(6.0);
                         }
-                        ui.label(RichText::new("STUDY DESK").size(11.0).strong().color(GREEN));
-                        ui.heading("Moves & notes");
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("STUDY DESK").font(desk_bold(10.5)).extra_letter_spacing(1.0).color(MUTED));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(loaded) = &mut self.loaded {
+                                    let marked = loaded.game.bookmarks.contains(&self.current);
+                                    if bookmark_button(ui, marked, self.current > 0 && self.play.is_none()).clicked() {
+                                        if marked { loaded.game.bookmarks.remove(&self.current); } else { loaded.game.bookmarks.insert(self.current); }
+                                        self.dirty = true;
+                                    }
+                                    if self.play.is_none() {
+                                        let menu = egui::containers::menu::MenuButton::from_button(
+                                            egui::Button::new("⋯").frame(false),
+                                        ).config(egui::containers::menu::MenuConfig::new()
+                                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside));
+                                        let (button, _) = menu.ui(ui, |ui| {
+                                            if ui.checkbox(&mut self.full_move_tree, "Full variation tree").changed() {
+                                                self.scrolled_node = None;
+                                                ui.close();
+                                            }
+                                            if self.current > 0 {
+                                                ui.separator();
+                                                ui.label("Position tags");
+                                                let tags = loaded.game.position_labels.entry(self.current).or_default();
+                                                let known = self.page.as_ref().map(|p| p.labels.as_slice()).unwrap_or_default();
+                                                self.dirty |= tag_editor(ui, tags, known, &mut self.tag_draft, "position");
+                                                if tags.is_empty() { loaded.game.position_labels.remove(&self.current); }
+                                            }
+                                        });
+                                        button.on_hover_text("Move list options and position tags");
+                                    }
+                                }
+                            });
+                        });
+                        ui.label(RichText::new("Moves & notes").font(desk_bold(17.0)));
+                        ui.add_space(3.0);
                         if self.loaded.is_none() {
                             ui.label(
                                 "Select a game to explore its moves and write your own notes.",
@@ -2808,41 +3206,44 @@ impl App {
                         }
                         let mut rebuild = false;
                         let editable = self.play.is_none();
-                        if let Some(replay) = &self.replay {
+                        if self.shown[MOVES] && let Some(replay) = &self.replay {
                             let mut next = self.current;
-                            egui::ScrollArea::vertical()
-                                .id_salt("moves")
-                                .max_height(self.moves_height)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let Some(loaded) = &mut self.loaded else { return };
-                                    let mut sheet = Sheet {
-                                        replay,
-                                        cloth: &self.bookcloth,
-                                        art: &self.piece_art,
-                                        flipped: self.flipped,
-                                        first_added: loaded.game.first_added(replay),
-                                        loaded,
-                                        folded: &mut self.folded,
-                                        current: self.current,
-                                        scroll: self.scrolled_node != Some(self.current),
-                                        editable,
-                                        practising,
-                                        next,
-                                        rebuild: false,
-                                        edited: false,
-                                        delete_from: None,
-                                    };
-                                    sheet.show(ui);
-                                    next = sheet.next;
-                                    rebuild = sheet.rebuild;
-                                    if sheet.edited {
-                                        self.dirty = true;
-                                    }
-                                    if sheet.delete_from.is_some() {
-                                        self.delete_from = sheet.delete_from;
-                                    }
-                                });
+                            let frame = egui::Frame::new().fill(STUDY_SHEET).stroke(egui::Stroke::new(1.0_f32, LIBRARY_RULE))
+                                .corner_radius(6).inner_margin(9);
+                            frame.show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("moves")
+                                    .max_height(moves_height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let Some(loaded) = &mut self.loaded else { return };
+                                        let mut sheet = Sheet {
+                                            replay,
+                                            board_art: &self.board_art,
+                                            flipped: self.flipped,
+                                            first_added: loaded.game.first_added(replay),
+                                            loaded,
+                                            folded: &mut self.folded,
+                                            current: self.current,
+                                            scroll: self.scrolled_node != Some(self.current),
+                                            editable,
+                                            practising,
+                                            next,
+                                            rebuild: false,
+                                            edited: false,
+                                            delete_from: None,
+                                        };
+                                        sheet.show(ui, self.full_move_tree || !editable);
+                                        next = sheet.next;
+                                        rebuild = sheet.rebuild;
+                                        if sheet.edited {
+                                            self.dirty = true;
+                                        }
+                                        if sheet.delete_from.is_some() {
+                                            self.delete_from = sheet.delete_from;
+                                        }
+                                    });
+                            });
                             let main = replay.line(0);
                             if !main.contains(&self.current) && !practising && ui.button("Return to main line").clicked() {
                                 // Back to the game move the side line branched from.
@@ -2868,65 +3269,52 @@ impl App {
                             self.board_position = Some((loaded.id, self.current));
                         }
                         if self.play.is_none() {
-                            let title = self
-                                .replay
-                                .as_ref()
-                                .filter(|_| self.current > 0)
-                                .map(|r| format!("Notes after {}", r.label(self.current)))
-                                .unwrap_or_else(|| "Game notes".into());
-                            // The rule between moves and notes is a drag handle for the move list height.
-                            ui.add_space(6.0);
-                            resize_rule(ui, &mut self.moves_height, 80.0..=900.0, ns_string!("MovesHeight"));
-                            // Notes, like moves, wait for Save (⌘S) or Discard.
-                            header(ui, title, if self.dirty { "Unsaved" } else { "Saved" });
-                            if let Some(loaded) = &mut self.loaded {
-                                let note = loaded.notes.entry(self.current).or_default();
-                                let sheet = ui.painter().add(egui::Shape::Noop);
-                                let response = ui.add(
-                                    egui::TextEdit::multiline(note)
-                                        .id_salt((loaded.id, self.current))
-                                        .hint_text("Plans, ideas, things to remember…")
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(5)
-                                        .frame(false)
-                                        .margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 4 }),
-                                );
-                                // Ruled notepaper behind the text: rules sit on each text baseline.
-                                let rect = response.rect;
-                                let row = ui.fonts_mut(|f| f.row_height(&egui::TextStyle::Body.resolve(ui.style())));
-                                let focused = response.has_focus();
-                                let mut shapes = vec![
-                                    egui::Shape::rect_filled(rect, 4, ui.visuals().extreme_bg_color),
-                                    egui::Shape::vline(rect.left() + 9.5, rect.y_range(), egui::Stroke::new(1.0_f32, RIBBON.gamma_multiply(0.45))),
-                                ];
-                                let mut y = rect.top() + 4.0 + row;
-                                while y < rect.bottom() - 2.0 {
-                                    shapes.push(egui::Shape::hline(rect.x_range().shrink(2.0), y.round() + 0.5, egui::Stroke::new(1.0_f32, FOLD.gamma_multiply(0.7))));
-                                    y += row;
+                            if self.shown[MOVES] {
+                                if resize_rule(ui, &mut moves_height, 80.0..=auto_height.max(900.0), ns_string!("MovesHeight")) {
+                                    self.moves_height = moves_height;
                                 }
-                                shapes.push(egui::Shape::rect_stroke(rect, 4, egui::Stroke::new(1.0_f32, if focused { GREEN } else { BEVEL }), egui::StrokeKind::Inside));
-                                ui.painter().set(sheet, egui::Shape::Vec(shapes));
-                                top_shadow(ui.painter(), rect.shrink(1.0), 3);
+                                if let Some(replay) = &self.replay
+                                    && let Some(next) = continuations(ui, replay, self.current)
+                                {
+                                    self.current = next;
+                                }
+                            }
+                            // Notes, like moves, wait for Save (⌘S) or Discard.
+                            if self.shown[NOTES] {
+                                let title = self
+                                    .replay
+                                    .as_ref()
+                                    .filter(|_| self.current > 0)
+                                    .map(|r| format!("Notes after {}", r.label(self.current)))
+                                    .unwrap_or_else(|| "Game notes".into());
+                                header(ui, title, if self.dirty { "Unsaved" } else { "Saved" });
+                            }
+                            if self.shown[NOTES] && let Some(loaded) = &mut self.loaded {
+                                let note = loaded.notes.entry(self.current).or_default();
+                                let response = ui.add(egui::TextEdit::multiline(note)
+                                    .id_salt((loaded.id, self.current))
+                                    .hint_text("Plans, ideas, things to remember…")
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(3)
+                                    .font(egui::FontId::proportional(13.0))
+                                    .margin(egui::Margin::symmetric(10, 9)));
                                 if response.changed() {
                                     self.dirty = true;
                                 }
-                                if self.current > 0 {
-                                    let known = self.page.as_ref().map(|p| p.labels.as_slice()).unwrap_or_default();
-                                    let tags = loaded.game.position_labels.entry(self.current).or_default();
-                                    let changed = tag_editor(ui, tags, known, &mut self.tag_draft, "position");
-                                    if tags.is_empty() {
-                                        loaded.game.position_labels.remove(&self.current);
-                                    }
-                                    // Position tags belong to their move, so they wait for Save with it.
-                                    if changed {
-                                        self.dirty = true;
-                                    }
-                                }
                             }
-                            self.engine_panel(ui, ctx);
-                            self.review_panel(ui, ctx);
+                            if self.shown[STOCKFISH] {
+                                self.engine_panel(ui, ctx);
+                            } else {
+                                self.background_engine(ctx);
+                            }
+                            if self.shown[REVIEW] {
+                                self.review_panel(ui, ctx);
+                            }
                         } else if !practising {
                             self.play_panel(ui, ctx);
+                        }
+                        if !self.shown[DETAILS] {
+                            return;
                         }
                         ui.add_space(6.0);
                         ui.separator();
@@ -2966,7 +3354,7 @@ impl App {
                 board_fullscreen_button(ui, fullscreen);
             }
             let (Some(loaded), Some(title)) = (self.loaded.as_ref(), title) else { return };
-            if !fullscreen {
+            if !fullscreen && self.shown[HEADER] {
                 let subtitle = match &self.play {
                     Some(play) if play.train.is_some() => "Train on mistakes  ·  find the better move".into(),
                     Some(Play { practice: Some(p), .. }) => format!("Move practice  ·  {} plays {} from memory", p.student.1, if p.color == Color::White { "White" } else { "Black" }),
@@ -2974,43 +3362,65 @@ impl App {
                     None if loaded.id < 0 => "Not saved to the library  ·  paste a FEN (⌘V) to set up a position".into(),
                     None => workspace_subtitle(&loaded.game),
                 };
-                ui.label(RichText::new("GAME WORKSPACE").size(11.0).strong().color(GREEN));
                 let saved = loaded.id >= 0;
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading(title);
-                    let starred = self.loaded.as_ref().unwrap().starred;
-                    if self.play.is_none() && !saved && !self.loading && keyed(ui.button("Board editor"), CMD, egui::Key::B, "")
-                        && let Some(position) = self.replay.as_ref().and_then(|r| r.nodes[self.current].position.as_ref())
-                    {
-                        self.board_editor = Some(BoardEditor { setup: position.to_setup(EnPassantMode::Always), piece: Some(Color::White.pawn()) });
-                    }
-                    if self.play.is_none() && !saved && keyed(ui.button("Save to library"), CMD_SHIFT, egui::Key::S, "") {
-                        self.save_analysis(ctx);
-                    }
-                    if self.play.is_none() && saved && keyed(ui.add(egui::Button::new(RichText::new(if starred { "★" } else { "☆" }).color(if starred { RIBBON } else { MUTED }))), CMD, egui::Key::D, "Favourite this game") {
-                        self.save_meta(move |l| l.starred = !starred);
-                    }
-                    if self.pending() {
-                        if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(GREEN)).on_hover_text("Save your changes to this game · ⌘S").clicked() {
-                            self.save();
+                let mut header = ui.available_rect_before_wrap();
+                let inline = self.replay.is_some() && header.width() >= MATERIAL_PANEL_WIDTH + 340.0;
+                let panel_top = header.right_top() - Vec2::new(MATERIAL_PANEL_WIDTH + 20.0, 0.0);
+                if inline {
+                    header.max.x = panel_top.x - 12.0;
+                }
+                ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
+                    ui.label(RichText::new("GAME WORKSPACE").size(11.0).strong().color(GREEN));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.heading(title);
+                        let starred = self.loaded.as_ref().unwrap().starred;
+                        if self.play.is_none() && !saved && !self.loading && keyed(ui.button("Board editor"), CMD, egui::Key::B, "")
+                            && let Some(position) = self.replay.as_ref().and_then(|r| r.nodes[self.current].position.as_ref())
+                        {
+                            self.board_editor = Some(BoardEditor { setup: position.to_setup(EnPassantMode::Always), piece: Some(Color::White.pawn()) });
                         }
-                        if ui.button("Discard").on_hover_text("Go back to the last saved version").clicked() {
-                            self.discard();
+                        if self.play.is_none() && !saved && keyed(ui.button("Save to library"), CMD_SHIFT, egui::Key::S, "") {
+                            self.save_analysis(ctx);
                         }
+                        if self.play.is_none() && saved && keyed(ui.add(egui::Button::new(RichText::new(if starred { "★" } else { "☆" }).color(if starred { RIBBON } else { MUTED }))), CMD, egui::Key::D, "Favourite this game") {
+                            self.save_meta(move |l| l.starred = !starred);
+                        }
+                        if self.pending() {
+                            if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(GREEN)).on_hover_text("Save your changes to this game · ⌘S").clicked() {
+                                self.save();
+                            }
+                            if ui.button("Discard").on_hover_text("Go back to the last saved version").clicked() {
+                                self.discard();
+                            }
+                        }
+                        if self.play.is_none() && ui.button("New board").on_hover_text("A fresh, unsaved board · ⌘N").clicked() {
+                            self.new_board();
+                        }
+                    });
+                    if !subtitle.is_empty() {
+                        ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
                     }
-                    if self.play.is_none() && ui.button("New board").on_hover_text("A fresh, unsaved board · ⌘N").clicked() {
-                        self.new_board();
+                    if self.play.is_none() && saved {
+                        let known = self.page.as_ref().map(|p| p.labels.as_slice()).unwrap_or_default();
+                        let loaded = self.loaded.as_mut().unwrap();
+                        if tag_editor(ui, &mut loaded.game.labels, known, &mut self.tag_draft, "game") {
+                            let labels = loaded.game.labels.clone();
+                            self.save_meta(move |l| l.game.labels = labels.clone());
+                        }
                     }
                 });
-                if !subtitle.is_empty() {
-                    ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
-                }
-                if self.play.is_none() && saved {
-                    let known = self.page.as_ref().map(|p| p.labels.as_slice()).unwrap_or_default();
-                    let loaded = self.loaded.as_mut().unwrap();
-                    if tag_editor(ui, &mut loaded.game.labels, known, &mut self.tag_draft, "game") {
-                        let labels = loaded.game.labels.clone();
-                        self.save_meta(move |l| l.game.labels = labels.clone());
+                if let Some(node) = self.replay.as_ref().and_then(|replay| replay.nodes.get(self.current))
+                    && let Some(position) = &node.position
+                {
+                    let width = MATERIAL_PANEL_WIDTH.min(ui.available_width());
+                    let top = if inline { panel_top } else {
+                        egui::pos2(ui.max_rect().right() - width, ui.cursor().top())
+                    };
+                    let panel = egui::Rect::from_min_size(top, Vec2::new(width, 50.0));
+                    let first = Color::from_black(self.flipped);
+                    material_panel(ui, panel, self.board_art.pieces.id(), node.captures, first, engine::material_balance(position, first));
+                    if panel.bottom() > ui.cursor().top() {
+                        ui.advance_cursor_after_rect(panel);
                     }
                 }
                 ui.add_space(14.0);
@@ -3026,7 +3436,7 @@ impl App {
             const BIND: f32 = 22.0;
             // Room below for the controls row, plus the review graph or its hint line when shown.
             let has_review = self.loaded.as_ref().is_some_and(|l| l.game.review.is_some());
-            let reserve = if fullscreen { 42.0 } else if has_review { 125.0 } else if self.play.is_some() { 52.0 } else { 75.0 };
+            let reserve = if fullscreen || !self.shown[GRAPH] { 42.0 } else if has_review { 125.0 } else if self.play.is_some() { 52.0 } else { 75.0 };
             // A game with Lichess clocks keeps room right of the board for them.
             let has_clocks = self.loaded.as_ref().is_some_and(|l| l.game.tokens.iter().any(|t| matches!(t, crate::pgn::Token::Comment(c) if c.contains("[%clk "))));
             let room = if has_clocks { 80.0 } else { 0.0 };
@@ -3043,7 +3453,7 @@ impl App {
             let painter = ui.painter();
             painter.add(egui::Shadow { offset: [0, 10], blur: 26, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(cover, 6));
             painter.add(egui::Shadow { offset: [0, 2], blur: 3, spread: 0, color: Color32::from_black_alpha(70) }.as_shape(cover, 6));
-            material(painter, &cloth, cover, CLOTH, 150.0);
+            material(painter, &cloth, cover, self.board_art.theme.frame(), 150.0);
             painter.rect_stroke(cover, 2, egui::Stroke::new(1.0_f32, CLOTH_SHADOW), egui::StrokeKind::Inside);
             painter.hline(cover.x_range().shrink(2.0), cover.top() + 1.5, egui::Stroke::new(1.0_f32, Color32::from_white_alpha(28)));
             // Squares sit in a shallow recess pressed into the cover.
@@ -3068,7 +3478,7 @@ impl App {
                     painter.galley(chip.center() - galley.size() / 2.0, galley, INK);
                 }
             }
-            if self.play.as_ref().is_none_or(|p| p.settings.show_evaluation) {
+            if self.shown[EVALUATION_BAR] && self.play.as_ref().is_none_or(|p| p.settings.show_evaluation) {
             let saved_score = self.loaded.as_ref().and_then(|g| g.game.review.as_ref())
                 .and_then(|report| report.moves.iter().find(|m| m.node == self.current)).map(|m| m.score.as_str());
             let score = self.lines.first().map(|e| e.score.as_str()).or(saved_score);
@@ -3121,7 +3531,7 @@ impl App {
                 origin + Vec2::new((col as f32 + 0.5) * cell, (row as f32 + 0.5) * cell)
             };
             let draw_piece = |piece: shakmaty::Piece, at: egui::Pos2| {
-                painter.image(self.piece_art.id(), egui::Rect::from_center_size(at, Vec2::splat(cell)), piece_uv(piece), Color32::WHITE);
+                painter.image(self.board_art.pieces.id(), egui::Rect::from_center_size(at, Vec2::splat(cell)), piece_uv(piece), Color32::WHITE);
             };
             // Each piece that arrived on a square glides from the nearest square it left.
             const SLIDE: f32 = 0.2;
@@ -3149,12 +3559,7 @@ impl App {
                 let square_rect = egui::Rect::from_min_size(min,Vec2::splat(cell));
                 let changed = replay.nodes[self.current].parent.and_then(|id| replay.nodes[id].position.as_ref())
                     .is_some_and(|previous| previous.board().piece_at(square) != pos.board().piece_at(square));
-                let tint = if self.selected_square == Some(square) { Color32::from_rgb(250, 213, 100) } else { square_tint((row + col) % 2 == 0, changed) };
-                let cloth_uv = egui::Rect::from_min_size(
-                    egui::pos2(col as f32 * 0.5, row as f32 * 0.5),
-                    Vec2::splat(0.5),
-                );
-                painter.image(self.bookcloth.id(), square_rect, cloth_uv, tint);
+                self.board_art.paint_square(painter, square_rect, [col, row], changed, self.selected_square == Some(square));
                 let destination = self.selected_square.is_some_and(|from| legal.iter().any(|m| m.from() == Some(from) && move_destination(*m) == square));
                 if destination { painter.circle_filled(square_rect.center(), cell * 0.12, Color32::from_black_alpha(75)); }
                 let piece = pos.board().piece_at(square);
@@ -3223,7 +3628,7 @@ impl App {
             if let Some((quality, _, Some(suggested))) = verdict
                 && matches!(quality, engine::Quality::Inaccuracy | engine::Quality::Mistake | engine::Quality::Blunder)
             {
-                // Deep bookcloth green reads on both the ivory and the green squares.
+                // Deep green keeps the review arrow visible on both squares.
                 arrow(suggested, Color32::from_rgba_unmultiplied(CLOTH.r(), CLOTH.g(), CLOTH.b(), 190), cell * 0.32, cell * 0.11);
             }
             // Where the line branches, an arrow for each next move: the continuation bolder, alternatives fainter.
@@ -3245,11 +3650,13 @@ impl App {
                 let Some(best) = line.best.filter(|m| legal.contains(m)) else { continue };
                 let top = line.multipv == 1;
                 let (head, width) = if top { (cell * 0.4, cell * 0.16) } else { (cell * 0.32, cell * 0.11) };
-                let color = if top { Color32::from_rgba_unmultiplied(40, 110, 200, 180) } else { Color32::from_rgba_unmultiplied(40, 110, 200, 100) };
+                // Blue for good lines, red for lines that would be a mistake; the label a shade darker.
+                let ([r, g, b], [lr, lg, lb]) = if weak_line(&self.lines, line) { ([206, 17, 30], [140, 15, 25]) } else { ([40, 110, 200], [25, 70, 140]) };
+                let color = Color32::from_rgba_unmultiplied(r, g, b, if top { 180 } else { 100 });
                 let (start, base) = arrow(best, color, head, width);
                 let galley = painter.layout_no_wrap(line.score.clone(), egui::FontId::proportional((cell * 0.2).clamp(10.0, 14.0)), Color32::WHITE);
                 let label = egui::Rect::from_center_size(start + (base - start) * 0.5, galley.size() + Vec2::new(8.0, 2.0));
-                painter.rect_filled(label, 4, Color32::from_rgba_unmultiplied(25, 70, 140, if top { 230 } else { 190 }));
+                painter.rect_filled(label, 4, Color32::from_rgba_unmultiplied(lr, lg, lb, if top { 230 } else { 190 }));
                 painter.galley(label.min + Vec2::new(4.0, 1.0), galley, Color32::WHITE);
             }
             let saved = self.loaded.as_ref().and_then(|l| l.game.drawings.get(&self.current)).map(|d| d.as_slice()).unwrap_or_default();
@@ -3329,7 +3736,7 @@ impl App {
                     self.status = ("Position copied".into(), Instant::now());
                 }
             });
-            if fullscreen { return; }
+            if fullscreen || !self.shown[GRAPH] { return; }
             // Evaluation graph from the game review: ivory rises with White's advantage, like the bar beside the board.
             let points: Vec<(usize, f32, String, engine::Quality)> = self.loaded.as_ref().and_then(|l| l.game.review.as_ref())
                 .map(|review| review.moves.iter().filter_map(|m| {
@@ -3390,20 +3797,63 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events();
-        if let Some(tag) = self.file_menu.as_ref().and_then(|m| m.target.ivars().1.take())
+        if self.gif.as_ref().is_some_and(|job| job.is_finished()) {
+            match self.gif.take().unwrap().join() {
+                Ok(Ok((name, gif))) => match copy_gif(&name, &gif) {
+                    Ok(()) => self.status = (format!("GIF copied to the clipboard ({:.1} MB).", gif.len() as f64 / 1e6), Instant::now()),
+                    Err(e) => self.error = Some(format!("Could not copy the GIF: {e}")),
+                },
+                Ok(Err(e)) => self.error = Some(format!("Could not make the GIF: {e}")),
+                Err(_) => self.error = Some("Making the GIF failed.".into()),
+            }
+        }
+        let picked = self.menu_bar.as_ref().and_then(|m| m.target.ivars().1.take());
+        if let Some(theme) = Theme::ALL.into_iter().find(|theme| picked == Some(THEMES + *theme as isize)) {
+            if self.board_art.theme != theme {
+                self.board_art = BoardArt::load(ctx, theme, &self.bookcloth);
+            }
+            // SAFETY: NSString is a property-list type supported by NSUserDefaults.
+            unsafe {
+                NSUserDefaults::standardUserDefaults()
+                    .setObject_forKey(Some(&NSString::from_str(theme.title())), ns_string!("Theme"));
+            }
+        } else if let Some(font) = Font::ALL.into_iter().find(|f| picked == Some(FONTS + *f as isize)) {
+            if self.font != font {
+                font.apply(ctx);
+                self.font = font;
+            }
+            // SAFETY: NSString is a property-list type supported by NSUserDefaults.
+            unsafe {
+                NSUserDefaults::standardUserDefaults()
+                    .setObject_forKey(Some(&NSString::from_str(font.title())), ns_string!("Font"));
+            }
+        } else if let Some(tag) = picked && (VIEW..VIEW + PANELS.len() as isize).contains(&tag) {
+            self.shown[(tag - VIEW) as usize] ^= true;
+            let hidden = self.shown.iter().enumerate().filter(|(_, on)| !**on).map(|(i, _)| 1 << i).sum();
+            NSUserDefaults::standardUserDefaults().setInteger_forKey(hidden, ns_string!("HiddenPanels"));
+        } else if let Some(tag) = picked
             && self.file_item_enabled(ctx, tag)
         {
             if tag == IMPORT {
                 self.choose_import(ctx);
             } else if tag == COPY_IMAGE {
-                self.board_image = Some(None);
+                self.board_image = true;
             } else {
                 self.export(tag == EXPORT_GAME);
             }
         }
-        if let Some(menu) = &self.file_menu {
+        if let Some(menu) = &self.menu_bar {
             for item in &menu.items {
                 item.setEnabled(self.file_item_enabled(ctx, item.tag()));
+            }
+            for (item, &shown) in menu.panels.iter().zip(&self.shown) {
+                item.setState(if shown { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+            for (item, theme) in menu.themes.iter().zip(Theme::ALL) {
+                item.setState(if self.board_art.theme == theme { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+            for (item, font) in menu.fonts.iter().zip(Font::ALL) {
+                item.setState(if self.font == font { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
         if self
@@ -3451,7 +3901,7 @@ impl eframe::App for App {
             if plain(egui::Key::F) {
                 self.flip();
             }
-            if plain(egui::Key::P) && self.play.is_none() && self.play_setup.is_none() && self.engine_path.is_some() {
+            if plain(egui::Key::P) && self.play.is_none() && self.play_setup.is_none() && (self.engine_path.is_some() || self.lc0.is_some()) {
                 self.play_setup = Some(NEW_PLAY);
             }
             if plain(egui::Key::L) && self.engine_path.is_some() {
@@ -3512,6 +3962,8 @@ impl eframe::App for App {
         if let Some(text) = pasted {
             let on_board = self.play.is_none() && self.loaded.as_ref().is_some_and(|l| l.id < 0);
             match text.trim().parse::<Fen>() {
+                _ if let Some(id) = lichess_id(&text) => self.import_lichess(id, ctx),
+                _ if text.trim().starts_with("http") => self.error = Some("Only lichess game links can be imported.".into()),
                 // On the analysis board a FEN sets up the position; save it from there if it is worth keeping.
                 Ok(fen) if on_board => match fen.into_position(shakmaty::CastlingMode::Standard) {
                     Ok(position) => self.show_analysis_board(Some(&position)),
@@ -3521,7 +3973,7 @@ impl eframe::App for App {
                     let path = std::env::temp_dir().join("chesslib-paste.pgn");
                     match std::fs::write(&path, pasted_pgn(text)) { Ok(()) => self.import_files(vec![path], ctx), Err(e) => self.error = Some(e.to_string()) }
                 }
-            }
+           }
         }
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if !fullscreen {
@@ -3530,12 +3982,11 @@ impl eframe::App for App {
         if self.loaded.is_none() && self.play.is_none() {
             self.show_analysis_board(None);
         }
-        if !fullscreen || self.play.is_some() {
+        // Play and practice are run from the desk, so it stays while they last.
+        if self.play.is_some() || !fullscreen && self.shown[DESK] {
             self.notebook(ctx, fullscreen);
         } else {
-            self.poll_study_engine();
-            let position = self.replay.as_ref().and_then(|r| r.nodes[self.current].position.clone());
-            self.start_continuous_analysis(ctx, position);
+            self.background_engine(ctx);
         }
         self.position_changed();
         self.board(ctx, fullscreen);
@@ -3554,14 +4005,28 @@ impl eframe::App for App {
                         ui.selectable_value(&mut settings.human, Color::White, "As White");
                         ui.selectable_value(&mut settings.human, Color::Black, "As Black");
                     });
-                    ui.add(egui::Slider::new(&mut settings.level, 0..=20).text("Stockfish level"));
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut settings.maia, false, "Stockfish");
+                        ui.selectable_value(&mut settings.maia, true, "Maia");
+                    });
+                    let ready = if settings.maia {
+                        ui.add(egui::Slider::new(&mut settings.rating, 1100..=1900).step_by(100.0).text("Maia rating"));
+                        ui.small("Maia plays the move a human of this rating would.");
+                        if self.lc0.is_none() {
+                            ui.colored_label(Color32::DARK_RED, "Maia runs on lc0: brew install lc0");
+                        }
+                        self.lc0.is_some()
+                    } else {
+                        ui.add(egui::Slider::new(&mut settings.level, 0..=20).text("Stockfish level"));
+                        self.engine_path.is_some()
+                    };
                     ui.checkbox(&mut settings.show_evaluation, "Show evaluation");
                     if self.replay.is_some() {
                         ui.small("Starts from the position on the board.");
                     }
                     ui.horizontal(|ui| {
                         start = ui
-                            .add(egui::Button::new(RichText::new("Start").color(Color32::WHITE)).fill(RIBBON).stroke(egui::Stroke::new(1.0_f32, RIBBON_LIGHT)))
+                            .add_enabled(ready, egui::Button::new(RichText::new("Start").color(Color32::WHITE)).fill(RIBBON).stroke(egui::Stroke::new(1.0_f32, RIBBON_LIGHT)))
                             .clicked();
                         cancel = ui.button("Cancel").clicked();
                     });
@@ -4092,51 +4557,6 @@ fn material(painter: &egui::Painter, cloth: &egui::TextureHandle, rect: egui::Re
     painter.image(cloth.id(), rect, uv, color);
 }
 
-fn analysis_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), egui::Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "Continuous analysis"));
-    let visuals = ui.style().interact_selectable(&response, *on);
-    let track = egui::Rect::from_center_size(rect.center(), Vec2::new(28.0, 16.0));
-    ui.painter().rect(track, 8.0, if *on { GREEN } else { visuals.bg_fill }, visuals.bg_stroke, egui::StrokeKind::Inside);
-    let x = if *on { track.right() - 8.0 } else { track.left() + 8.0 };
-    ui.painter().circle_filled(egui::pos2(x, track.center().y), 5.0, PAPER);
-    response
-}
-
-#[cfg(test)]
-#[test]
-fn analysis_toggle_clicks_and_disabled_state() {
-    let ctx = egui::Context::default();
-    let mut on = false;
-    let mut frame = |events, enabled| {
-        let mut response = None;
-        let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                response = Some(ui.add_enabled(enabled, |ui: &mut egui::Ui| analysis_toggle(ui, &mut on)));
-            });
-        });
-        (response.unwrap(), on)
-    };
-    let (response, _) = frame(vec![], true);
-    let pos = response.rect.center();
-    let click = || vec![
-        egui::Event::PointerMoved(pos),
-        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
-        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
-    ];
-    let (response, on) = frame(click(), true);
-    assert!(response.changed() && on);
-    let (response, on) = frame(click(), false);
-    assert!(!response.changed() && on);
-    frame(vec![], true);
-    let (response, on) = frame(click(), true);
-    assert!(response.changed() && !on);
-}
-
 /// A study-desk section: rule, bold title, and quiet status on the right.
 fn section(ui: &mut egui::Ui, title: impl Into<String>, meta: &str) {
     ui.add_space(6.0);
@@ -4146,7 +4566,7 @@ fn section(ui: &mut egui::Ui, title: impl Into<String>, meta: &str) {
 
 fn header(ui: &mut egui::Ui, title: impl Into<String>, meta: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong());
+        ui.label(RichText::new(title.into()).font(desk_bold(13.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(meta).size(12.0).color(MUTED));
         });
@@ -4154,11 +4574,52 @@ fn header(ui: &mut egui::Ui, title: impl Into<String>, meta: &str) {
 }
 
 const PRACTICE_BRONZE: Color32 = Color32::from_rgb(151, 92, 40);
+const STUDY_PAPER: Color32 = Color32::from_rgb(215, 206, 187);
+const STUDY_SHEET: Color32 = Color32::from_rgb(206, 197, 178);
+const STUDY_ACTIVE: Color32 = Color32::from_rgb(193, 214, 140);
 const DESK_CARD_RULE: Color32 = Color32::from_rgb(231, 219, 206);
 const DESK_PROGRESS: Color32 = Color32::from_rgb(190, 132, 72);
 const DESK_ACTION_FILL: Color32 = Color32::from_rgb(250, 238, 223);
 const DESK_ACTION_STROKE: Color32 = Color32::from_rgb(222, 172, 119);
 const PRACTICE_STAT_FILL: Color32 = Color32::from_rgb(249, 243, 236);
+
+fn bookmark_button(ui: &mut egui::Ui, marked: bool, enabled: bool) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, marked, "Bookmark this move"));
+        let center = rect.center();
+        let points = [(-4.0, -6.0), (4.0, -6.0), (4.0, 6.0), (0.0, 3.5), (-4.0, 6.0)]
+            .map(|(x, y)| center + Vec2::new(x, y));
+        let color = if enabled { RIBBON } else { MUTED };
+        if marked || response.hovered() {
+            ui.painter().rect_filled(egui::Rect::from_two_pos(points[0], points[2]), 0, color);
+            ui.painter().add(egui::Shape::convex_polygon(vec![points[2], points[3], points[4]], STUDY_PAPER, egui::Stroke::NONE));
+        }
+        ui.painter().add(egui::Shape::closed_line(points.to_vec(), egui::Stroke::new(1.2_f32, color)));
+        if response.has_focus() { ui.painter().rect_stroke(rect, 3, ui.visuals().selection.stroke, egui::StrokeKind::Inside); }
+        response.on_hover_text(if marked { "Remove bookmark" } else { "Bookmark this move" })
+    }).inner
+}
+
+fn continuations(ui: &mut egui::Ui, replay: &Replay, current: usize) -> Option<usize> {
+    let moves = &replay.nodes[current].children;
+    if moves.len() < 2 { return None; }
+    ui.label(RichText::new("Continue with").size(12.0).color(MUTED));
+    let mut next = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, &id) in moves.iter().enumerate() {
+            let node = &replay.nodes[id];
+            let mut button = egui::Button::new(RichText::new(&node.san).font(desk_bold(12.5)));
+            if i == 0 {
+                button = button.fill(LIBRARY_SELECTION).stroke(egui::Stroke::new(1.0_f32, GREEN));
+            }
+            if ui.add_enabled(node.position.is_some(), button).clicked() {
+                next = Some(id);
+            }
+        }
+    });
+    next
+}
 
 fn notebook_card() -> egui::Frame {
     egui::Frame::new()
@@ -4243,6 +4704,12 @@ fn review_summary(ui: &mut egui::Ui, report: &engine::Report) {
                 ui.end_row();
             }
         });
+}
+
+/// Whether an engine line would be a mistake next to the top line.
+fn weak_line(lines: &[engine::Evaluation], line: &engine::Evaluation) -> bool {
+    // MultiPV ranks lines best first for the side to move, so the gap's size is that side's loss.
+    lines.first().is_some_and(|best| (best.white_chance - line.white_chance).abs() >= engine::MISTAKE)
 }
 
 fn desk_bold(size: f32) -> egui::FontId {
@@ -4661,16 +5128,6 @@ fn paint_badge(painter: &egui::Painter, at: egui::Pos2, radius: f32, quality: en
     }
 }
 
-/// A square's colour over the bookcloth: ivory or sage, yellowed where the last move changed it.
-fn square_tint(light: bool, changed: bool) -> Color32 {
-    match (changed, light) {
-        (true, true) => Color32::from_rgb(241, 239, 169),
-        (true, false) => Color32::from_rgb(181, 193, 119),
-        (false, true) => Color32::from_rgb(255, 250, 231),
-        (false, false) => Color32::from_rgb(128, 157, 132),
-    }
-}
-
 /// An arrow from `start` to `end`, its shaft beginning `inset` along; returns the tail and the base of its head.
 fn paint_arrow(painter: &egui::Painter, start: egui::Pos2, end: egui::Pos2, color: Color32, head: f32, width: f32, inset: f32) -> (egui::Pos2, egui::Pos2) {
     let dir = (end - start).normalized();
@@ -4723,8 +5180,7 @@ const IMAGE_PARTS: [&str; 6] = ["Coordinates", "Last move", "Arrows and circles"
 struct Sheet<'a> {
     replay: &'a Replay,
     /// For the board preview when hovering a move.
-    cloth: &'a egui::TextureHandle,
-    art: &'a egui::TextureHandle,
+    board_art: &'a BoardArt,
     flipped: bool,
     loaded: &'a mut Loaded,
     /// Branch points whose side lines are folded into a one-line summary.
@@ -4754,15 +5210,10 @@ enum Entry {
 }
 
 impl Sheet<'_> {
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui, full_tree: bool) {
         let replay = self.replay;
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
         ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-        let main = replay.line(0);
-        let last = *main.last().unwrap();
-        let forks: Vec<usize> = (0..replay.nodes.len())
-            .filter(|&p| replay.nodes[p].children.len() > 1 || (p == last && !replay.nodes[p].children.is_empty()))
-            .collect();
         ui.horizontal(|ui| {
             let start = ui.selectable_label(self.current == 0, "Starting position");
             if start.clicked() {
@@ -4771,21 +5222,28 @@ impl Sheet<'_> {
             if self.current == 0 && self.scroll {
                 start.scroll_to_me(Some(egui::Align::Center));
             }
-            if !forks.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let fold = self.folded.is_empty();
-                    let label = RichText::new(if fold { "Fold side lines" } else { "Unfold side lines" }).size(12.0).color(MUTED);
-                    if ui.add(egui::Button::new(label).frame(false)).clicked() {
-                        if fold {
-                            self.folded.extend(&forks);
-                        } else {
-                            self.folded.clear();
+            if full_tree {
+                let main = replay.line(0);
+                let last = *main.last().unwrap();
+                let forks: Vec<usize> = (0..replay.nodes.len())
+                    .filter(|&p| replay.nodes[p].children.len() > 1 || (p == last && !replay.nodes[p].children.is_empty()))
+                    .collect();
+                if !forks.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fold = self.folded.is_empty();
+                        let label = RichText::new(if fold { "Fold side lines" } else { "Unfold side lines" }).size(12.0).color(MUTED);
+                        if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                            if fold {
+                                self.folded.extend(&forks);
+                            } else {
+                                self.folded.clear();
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
         });
-        let entries = scoresheet(replay, &self.loaded.notes);
+        let entries = if full_tree { scoresheet(replay, &self.loaded.notes) } else { study_rows(replay, self.current) };
         let height = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
         let cell = Vec2::new(((ui.available_width() - 36.0) / 2.0).floor(), height);
         let mut stripe = false;
@@ -4795,7 +5253,7 @@ impl Sheet<'_> {
                     let background = ui.painter().add(egui::Shape::Noop);
                     let rect = ui
                         .horizontal(|ui| {
-                            ui.add_sized([24.0, height], egui::Label::new(RichText::new(format!("{number}.")).color(MUTED)));
+                            ui.add_sized([24.0, height], egui::Label::new(RichText::new(format!("{number}.")).size(12.5).color(MUTED)));
                             match white {
                                 Some(id) => {
                                     self.token(ui, id, false, Some(cell));
@@ -4816,7 +5274,7 @@ impl Sheet<'_> {
                         .rect;
                     if stripe {
                         let rect = rect.with_max_x(ui.max_rect().right());
-                        ui.painter().set(background, egui::Shape::rect_filled(rect, 4, ui.visuals().faint_bg_color));
+                        ui.painter().set(background, egui::Shape::rect_filled(rect, 4, STUDY_PAPER));
                     }
                     stripe = !stripe;
                 }
@@ -4974,7 +5432,7 @@ impl Sheet<'_> {
             })
             .and_then(glyph_style);
         let side = cell.is_none();
-        let size = if side { 13.0 } else { 14.0 };
+        let size = 13.0;
         // Game moves in ink, the PGN's side lines a shade lighter, your own analysis in green.
         let ink = if replay.in_game(id) {
             INK
@@ -4992,9 +5450,11 @@ impl Sheet<'_> {
             let dots = if half.is_multiple_of(2) { "." } else { "..." };
             add(&mut job, RichText::new(format!("{}{dots} ", half / 2 + 1)).size(size).color(MUTED));
         }
-        add(&mut job, RichText::new(&node.san).size(size).color(ink));
+        let mut san = RichText::new(&node.san).size(size).color(ink);
+        if self.current == id { san = san.font(desk_bold(size)); }
+        add(&mut job, san);
         if let Some((symbol, color, _)) = glyph {
-            add(&mut job, RichText::new(symbol).size(size).strong().color(color));
+            add(&mut job, RichText::new(format!(" {symbol}")).font(desk_bold(11.5)).color(color));
         }
         if self.hidden(id) {
             // A blank bar the size of the move, with no preview.
@@ -5005,28 +5465,40 @@ impl Sheet<'_> {
             ui.painter().rect_filled(bar, 3, MUTED.gamma_multiply(0.3));
             return rect;
         }
-        // A diamond in the position's tag colour; notes show under their moves.
-        let mut signs = egui::text::LayoutJob::default();
-        let target = if side { &mut job } else { &mut signs };
+        if !side {
+            let siblings = replay.nodes[node.parent.unwrap()].children.len();
+            if siblings > 1 {
+                add(&mut job, RichText::new(format!(" +{}", siblings - 1)).font(desk_bold(11.0)).color(RIBBON));
+            }
+            if self.loaded.notes.get(&id).is_some_and(|n| !n.trim().is_empty()) {
+                add(&mut job, RichText::new(" ●").size(8.0).color(RIBBON));
+            }
+        }
         if let Some(tag) = &tag {
-            add(target, RichText::new(" ◆").size(9.0).color(tag_color(tag)));
+            add(&mut job, RichText::new(" ◆").size(9.0).color(tag_color(tag)));
         }
-        // The clock left after the move, as Lichess exports record it; the hour goes while it is zero.
         if let Some(clock) = replay.command(id, "clk").filter(|_| !side) {
-            add(&mut signs, RichText::new(format!("  {}", clock.strip_prefix("0:").unwrap_or(clock))).size(11.0).color(MUTED));
+            add(&mut job, RichText::new(format!("  {}", clock.strip_prefix("0:").unwrap_or(clock))).size(11.0).color(MUTED));
         }
-        let mut button = egui::Button::selectable(self.current == id, job);
-        if let Some(cell) = cell {
-            button = button.min_size(cell).right_text(signs);
+        let mut button = egui::Button::selectable(self.current == id, job).truncate();
+        if self.current == id {
+            button = button.fill(STUDY_ACTIVE).stroke(egui::Stroke::NONE);
         }
-        // Hovering shows the position after the move without leaving the current move.
-        let response = ui.add_enabled(node.position.is_some(), button).on_disabled_hover_text("This move from the PGN is illegal here");
+        let enabled = node.position.is_some();
+        let response = if let Some(cell) = cell {
+            ui.allocate_ui_with_layout(cell, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(cell);
+                ui.add_enabled(enabled, button)
+            }).inner
+        } else {
+            ui.add_enabled(enabled, button)
+        }.on_disabled_hover_text("This move from the PGN is illegal here");
         let response = match &node.position {
             Some(position) => response.on_hover_ui(|ui| {
                 ui.set_max_width(184.0);
                 ui.label(RichText::new(replay.label(id)).strong());
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(184.0), egui::Sense::hover());
-                mini_board(ui.painter(), self.cloth, self.art, rect, position.board(), self.flipped);
+                mini_board(ui.painter(), self.board_art, rect, position.board(), self.flipped);
             }),
             None => response,
         };
@@ -5100,6 +5572,22 @@ impl Sheet<'_> {
     }
 }
 
+/// The line through the board position, paired by full move even when a FEN starts with Black.
+fn study_rows(replay: &Replay, current: usize) -> Vec<Entry> {
+    let mut line = replay.line(current);
+    while let Some(next) = replay.next(*line.last().unwrap()) { line.push(next); }
+    line[1..].chunk_by(|a, b| replay.half_move(*a) / 2 == replay.half_move(*b) / 2)
+        .map(|pair| {
+            let half = replay.half_move(pair[0]);
+            let (white, black) = if half.is_multiple_of(2) {
+                (Some(pair[0]), pair.get(1).copied())
+            } else {
+                (None, Some(pair[0]))
+            };
+            Entry::Row(half / 2 + 1, white, black)
+        }).collect()
+}
+
 /// The scoresheet's rows, with the notes and side lines that break them, for the game's main line.
 fn scoresheet(replay: &Replay, notes: &crate::pgn::Notes) -> Vec<Entry> {
     let mut main = replay.line(0);
@@ -5148,18 +5636,16 @@ fn scoresheet(replay: &Replay, notes: &crate::pgn::Notes) -> Vec<Entry> {
     entries
 }
 
-/// The cloth squares and piece art of `board` in `rect`, as the board editor and move previews draw it.
-fn mini_board(painter: &egui::Painter, cloth: &egui::TextureHandle, art: &egui::TextureHandle, rect: egui::Rect, board: &shakmaty::Board, flipped: bool) {
+/// The board editor and move previews share the main board's square and piece art.
+fn mini_board(painter: &egui::Painter, board_art: &BoardArt, rect: egui::Rect, board: &shakmaty::Board, flipped: bool) {
     let cell = rect.width() / 8.0;
     for row in 0..8 {
         for col in 0..8 {
             let (file, rank) = if flipped { (7 - col, row) } else { (col, 7 - row) };
             let square = egui::Rect::from_min_size(rect.min + Vec2::new(col as f32 * cell, row as f32 * cell), Vec2::splat(cell));
-            let tint = if (row + col) % 2 == 0 { Color32::from_rgb(255, 250, 231) } else { Color32::from_rgb(128, 157, 132) };
-            let uv = egui::Rect::from_min_size(egui::pos2(col as f32 * 0.5, row as f32 * 0.5), Vec2::splat(0.5));
-            painter.image(cloth.id(), square, uv, tint);
+            board_art.paint_square(painter, square, [col, row], false, false);
             if let Some(piece) = board.piece_at(Square::new((rank * 8 + file) as u32)) {
-                painter.image(art.id(), square, piece_uv(piece), Color32::WHITE);
+                painter.image(board_art.pieces.id(), square, piece_uv(piece), Color32::WHITE);
             }
         }
     }
@@ -5182,6 +5668,8 @@ fn keyed(response: egui::Response, modifiers: egui::Modifiers, key: egui::Key, h
 fn shortcut_pressed(response: &egui::Response, shortcut: &egui::KeyboardShortcut) -> bool {
     response.enabled()
         && response.ctx.memory(|m| m.allows_interaction(response.layer_id))
+        // Plain-key shortcuts must not fire while typing in a text field.
+        && (!shortcut.modifiers.is_none() || !response.ctx.wants_keyboard_input())
         && response.ctx.input_mut(|i| i.modifiers.matches_exact(shortcut.modifiers) && i.consume_shortcut(shortcut))
 }
 
@@ -5205,6 +5693,107 @@ fn glyph_style(nag: u8) -> Option<(&'static str, Color32, &'static str)> {
         6 => ("?!", Color32::from_rgb(184, 138, 40), "Dubious move"),
         _ => return None,
     })
+}
+
+const MATERIAL_PANEL_WIDTH: f32 = 310.0;
+
+fn material_panel(ui: &egui::Ui, rect: egui::Rect, art: egui::TextureId, captures: ByColor<ByRole<u8>>, first: Color, balance: i32) {
+    let painter = ui.painter_at(rect);
+    painter.rect(rect, 8, LIBRARY_PAPER.gamma_multiply(0.55), egui::Stroke::new(1.0_f32, BEVEL), egui::StrokeKind::Inside);
+    let y = rect.center().y;
+    let title = painter.text(
+        rect.left_center() + Vec2::new(13.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "Material",
+        desk_bold(13.0),
+        INK,
+    );
+    let info = rect.right_center() - Vec2::new(20.0, 0.0);
+    painter.circle_stroke(info, 9.0, egui::Stroke::new(1.0_f32, MUTED));
+    painter.text(info, egui::Align2::CENTER_CENTER, "i", egui::FontId::proportional(12.0), MUTED);
+    let help = "Each side shows the pieces it has lost. The signed score is its material difference on the board, in pawns. A blank score means the material is equal.";
+    let response = ui.interact(egui::Rect::from_center_size(info, Vec2::splat(22.0)), ui.id().with("material-info"), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, help));
+    response.on_hover_cursor(egui::CursorIcon::Help).on_hover_text(help);
+
+    let left = title.right() + 14.0;
+    let right = info.x - 19.0;
+    let middle = (left + right) / 2.0;
+    painter.vline(middle, egui::Rangef::new(y - 10.0, y + 10.0), egui::Stroke::new(1.0_f32, BEVEL));
+    for (side, advantage, start, end) in [
+        (first, balance, left, middle - 8.0),
+        (!first, -balance, middle + 8.0, right),
+    ] {
+        let pill = egui::Rect::from_min_max(egui::pos2(start, y - 11.0), egui::pos2(end, y + 11.0));
+        material_pill(ui, pill, art, side, captures[!side], advantage);
+    }
+}
+
+fn material_pill(ui: &egui::Ui, rect: egui::Rect, art: egui::TextureId, side: Color, losses: ByRole<u8>, advantage: i32) {
+    const ICON: f32 = 22.0;
+    const STEP: f32 = 8.0;
+    let roles = [
+        (Role::Pawn, "pawn"),
+        (Role::Knight, "knight"),
+        (Role::Bishop, "bishop"),
+        (Role::Rook, "rook"),
+        (Role::Queen, "queen"),
+    ];
+    let lost = roles.iter().map(|(role, _)| losses[*role]).sum::<u8>();
+    let painter = ui.painter();
+    let (fill, ink) = if advantage < 0 {
+        (Color32::from_rgb(240, 207, 195), Color32::from_rgb(153, 44, 35))
+    } else {
+        (FOLD.gamma_multiply(0.34), INK)
+    };
+    painter.rect_filled(rect, 11, fill);
+    let score = (advantage != 0).then(|| {
+        let sign = if advantage > 0 { '+' } else { '−' };
+        let color = if advantage > 0 { GREEN } else { ink };
+        painter.layout_no_wrap(
+            format!("{sign}{}", advantage.abs()),
+            egui::FontId::proportional(12.0),
+            color,
+        )
+    });
+    let score_width = score.as_ref().map_or(0.0, |text| text.size().x);
+    let art_width = |count| ICON + STEP * f32::from(count - 1);
+    let icons: f32 = roles.iter().map(|(role, _)| losses[*role]).filter(|count| *count > 0).map(art_width).sum();
+    let gap = if lost > 0 && score.is_some() { 4.0 } else { 0.0 };
+    let scale = if lost == 0 { 1.0 } else { ((rect.width() - score_width - gap - 10.0) / icons).clamp(0.0, 1.0) };
+    let mut x = rect.center().x - (icons * scale + gap + score_width) / 2.0;
+    let y = rect.center().y;
+    let mut groups = Vec::new();
+    for (role, name) in roles {
+        let count = losses[role];
+        if count == 0 { continue; }
+        let uv = piece_uv(Piece { color: side, role });
+        for i in 0..count {
+            let center = egui::pos2(x + (ICON / 2.0 + STEP * f32::from(i)) * scale, y);
+            painter.image(art, egui::Rect::from_center_size(center, Vec2::splat(ICON * scale)), uv, Color32::WHITE);
+        }
+        x += art_width(count) * scale;
+        let plural = if count == 1 { "" } else { "s" };
+        groups.push(format!("{count} {name}{plural}"));
+    }
+    if let Some(score) = score {
+        painter.galley(egui::pos2(x + gap, y - score.size().y / 2.0), score, ink);
+    }
+
+    let name = if side.is_white() { "White" } else { "Black" };
+    let mut label = if lost == 0 {
+        format!("{name} has lost no pieces")
+    } else {
+        format!("{name} lost {}", groups.join(", "))
+    };
+    label.push_str(&if advantage == 0 {
+        " · Material equal".into()
+    } else {
+        format!(" · Material {advantage:+}")
+    });
+    let response = ui.interact(rect, ui.id().with(("material", side)), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    response.on_hover_text(label);
 }
 
 fn piece_uv(piece: Piece) -> egui::Rect {
@@ -5238,6 +5827,30 @@ fn move_destination(movement: Move) -> Square {
 mod tests {
     use super::*;
     use crate::pgn::Token;
+
+    #[test]
+    fn engine_lines_much_worse_than_the_best_are_weak() {
+        // +1.5, +1.2, -2 and -4 as White's winning chances, the top line first.
+        let lines: Vec<_> = [63.5, 60.9, 32.4, 18.7].into_iter().enumerate().map(|(i, white_chance)| engine::Evaluation {
+            score: String::new(), depth: 20, line: String::new(), best: None, white_chance, multipv: i + 1,
+        }).collect();
+        assert_eq!(lines.iter().map(|l| weak_line(&lines, l)).collect::<Vec<_>>(), [false, false, true, true]);
+        // Black to move: the same gaps from Black's side.
+        let black: Vec<_> = lines.iter().cloned().map(|l| engine::Evaluation { white_chance: 100.0 - l.white_chance, ..l }).collect();
+        assert_eq!(black.iter().map(|l| weak_line(&black, l)).collect::<Vec<_>>(), [false, false, true, true]);
+    }
+
+    #[test]
+    fn every_font_loads_and_covers_game_text() {
+        for font in Font::ALL {
+            let ctx = egui::Context::default();
+            font.apply(&ctx);
+            let _ = ctx.run(Default::default(), |_| {});
+            for id in [egui::FontId::proportional(14.0), desk_bold(14.0)] {
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&id, "Nxd4 ½–½ — Đukić Каспаров")), "{font:?}");
+            }
+        }
+    }
 
     #[test]
     fn button_shortcuts_need_their_exact_modifiers() {
@@ -5354,6 +5967,84 @@ mod tests {
     }
 
     #[test]
+    fn board_shows_captures_and_material_at_the_current_ply_and_orientation() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. e4 d5 2. exd5 Qxd5 3. c4 Qxc4 *".as_bytes())
+            .read_game(&mut crate::pgn::Parser)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        app.show_scratch(game, None);
+        let frame = |app: &mut App, current, width| {
+            app.current = current;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 720.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.board(ctx, false));
+            let cover = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == CLOTH_SHADOW && rect.rect.width() > 200.0 => Some(rect.rect),
+                _ => None,
+            }).unwrap();
+            let panel = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == BEVEL && rect.rect.width() == MATERIAL_PANEL_WIDTH => Some(rect.rect),
+                _ => None,
+            }).unwrap();
+            assert!(panel.right() <= width - 24.0 && panel.bottom() < cover.top());
+            let icons: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == app.board_art.pieces.id() && panel.contains_rect(mesh.calc_bounds()) => {
+                    Some((mesh.calc_bounds(), mesh.vertices[0].uv))
+                }
+                _ => None,
+            }).collect();
+            let scores: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text)
+                    if panel.contains(text.pos) && text.galley.text().starts_with(['+', '−']) =>
+                {
+                    Some((text.galley.text().to_owned(), text.pos))
+                }
+                _ => None,
+            }).collect();
+            (cover, icons, scores)
+        };
+
+        let (cover, icons, scores) = frame(&mut app, 6, 1080.0);
+        assert_eq!(scores.len(), 2);
+        let [(first, white), (second, _), (third, black)] = icons.as_slice() else { panic!("Expected three captured pieces") };
+        assert_eq!(first.center().y, third.center().y);
+        assert!(first.left() < second.left() && second.left() < first.right());
+        assert_eq!((scores[0].0.as_str(), scores[1].0.as_str()), ("−1", "+1"));
+        assert!(second.right() < scores[0].1.x && scores[0].1.x < third.left());
+        assert!(third.right() < scores[1].1.x);
+        assert_eq!(*white, piece_uv(Color::White.pawn()).min);
+        assert_eq!(*black, piece_uv(Color::Black.pawn()).min);
+
+        app.flip();
+        app.board_art = BoardArt::load(&ctx, Theme::Cameo, &app.bookcloth);
+        let (flipped_cover, icons, scores) = frame(&mut app, 6, 1080.0);
+        assert_eq!(flipped_cover, cover);
+        assert_eq!(icons.len(), 3);
+        assert_eq!(icons[0].1, piece_uv(Color::Black.pawn()).min);
+        assert_eq!(scores.len(), 2);
+        assert_eq!((scores[0].0.as_str(), scores[1].0.as_str()), ("+1", "−1"));
+        assert!(icons[0].0.right() < scores[0].1.x && scores[0].1.x < icons[1].0.left());
+
+        let (earlier_cover, icons, scores) = frame(&mut app, 4, 1080.0);
+        assert_eq!(earlier_cover, cover);
+        assert_eq!(icons.len(), 2);
+        assert!(scores.is_empty());
+        let (_, icons, scores) = frame(&mut app, 0, 1080.0);
+        assert!(icons.is_empty() && scores.is_empty());
+        let (_, icons, scores) = frame(&mut app, 6, 400.0);
+        assert_eq!(icons.len(), 3);
+        assert_eq!(scores.len(), 2);
+    }
+
+    #[test]
     fn game_review_summary_fits_the_narrow_notebook() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -5422,6 +6113,16 @@ mod tests {
     }
 
     #[test]
+    fn combined_theme_prefers_the_saved_theme_then_legacy_pieces() {
+        assert_eq!(Theme::from_preferences(Some("Playroom"), Some("Stone"), Some("Walnut")), Theme::Playroom);
+        assert_eq!(Theme::from_preferences(None, Some("Yuletide"), Some("Slate")), Theme::Yuletide);
+        assert_eq!(Theme::from_preferences(None, None, Some("Walnut")), Theme::Folio);
+        assert_eq!(Theme::from_preferences(None, None, Some("Slate")), Theme::Marble);
+        assert_eq!(Theme::from_preferences(None, None, Some("Plum")), Theme::Cameo);
+        assert_eq!(Theme::from_preferences(Some("Unknown"), None, None), Theme::Stone);
+    }
+
+    #[test]
     fn board_image_sizes_to_its_parts_and_copies_the_preview() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -5432,28 +6133,41 @@ mod tests {
         app.show_scratch(game, None);
         app.current = 3;
         assert!(app.file_item_enabled(&ctx, COPY_IMAGE));
+        app.board_art = BoardArt::load(&ctx, Theme::Stone, &app.bookcloth);
+        let old_pieces = app.board_art.pieces.clone();
+        app.board_art = BoardArt::load(&ctx, Theme::Marble, &app.bookcloth);
+        let marble = app.board_art.pieces.id();
+        let slate = app.board_art.grain.as_ref().unwrap().id();
         let mut sizes = vec![];
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let preview = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 for parts in [[true; 6], [false; 6]] {
                     sizes.push(app.board_image(ui, parts).unwrap().size());
                 }
             });
         });
+        let mut square_colors = Vec::new();
+        let mut pieces = 0;
+        for shape in preview.shapes {
+            if let egui::Shape::Mesh(mesh) = shape.shape {
+                assert_ne!(mesh.texture_id, old_pieces.id());
+                if mesh.texture_id == slate {
+                    square_colors.push(mesh.vertices[0].color);
+                }
+                if mesh.texture_id == marble {
+                    pieces += 1;
+                }
+            }
+        }
+        assert_eq!(pieces, 64);
+        assert_eq!(square_colors.len(), 128);
+        assert!(square_colors.contains(&Theme::Marble.square_tint(true, false)));
+        assert!(square_colors.contains(&Theme::Marble.square_tint(false, true)));
         // No evaluation yet, so no bar; the caption adds a band on top, coordinates a wider binding.
         assert_eq!(sizes, [Vec2::new(444.0, 472.0), Vec2::new(420.0, 420.0)]);
 
-        // The screenshot that Copy asked for comes back: the preview's rect is cut out and copied.
-        app.board_image = Some(Some(egui::Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(30.0, 40.0))));
-        let image = Arc::new(egui::ColorImage::filled([200, 200], Color32::RED));
-        let event = egui::Event::Screenshot { viewport_id: egui::ViewportId::ROOT, user_data: Default::default(), image };
-        let output = ctx.run(egui::RawInput { events: vec![event], ..Default::default() }, |ctx| app.board_image_dialog(ctx));
-        let copied = output.platform_output.commands.iter().find_map(|c| match c {
-            egui::OutputCommand::CopyImage(image) => Some(image.size),
-            _ => None,
-        });
-        assert_eq!(copied, Some([30, 40]));
-        assert!(app.board_image.is_none());
+        // Copy renders with OpenGL, which tests lack, so it reports that rather than copying.
+        assert_eq!(app.render_board_images(&ctx, [true; 6], 2.0, &[3]).unwrap_err(), "OpenGL is not available");
     }
 
     #[test]
@@ -5519,6 +6233,8 @@ mod tests {
             };
             let (session, game) = (position("This session"), position("This game"));
             assert_eq!(session.y == game.y && session.x < game.x, side_by_side);
+            let (playing, random) = (position("Playing White · 1 of 1 lines to go"), position("Random"));
+            assert!(random.x > playing.x && (random.y - playing.y).abs() < 20.0, "Random sits at the end of the lines row");
             let cards: Vec<_> = output
                 .shapes
                 .iter()
@@ -5670,7 +6386,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = library::open(&dir.path().join("db")).unwrap();
         let anna = library::add_student(&db, "Anna").unwrap();
-        let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false);
+        let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false, false);
         let (mut game, mut clock, mut at) = (Game::default(), Instant::now(), 0);
         let mut board = game.replay().unwrap();
         macro_rules! step { () => {{ clock += Duration::from_secs(5); p.step(&mut game, &mut board, &mut at, clock).unwrap() }} }
@@ -5713,7 +6429,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = library::open(&dir.path().join("db")).unwrap();
         let anna = library::add_student(&db, "Anna").unwrap();
-        let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false);
+        let mut p = Practice::new((anna, "Anna".into()), Color::White, book, Default::default(), HashMap::new(), false, false);
         p.shown = p.cards.iter().flatten().cloned().collect(); // as if every new move's arrow was seen already
         assert_eq!(p.lines.len(), 3);
         let mut game = Game::default();
@@ -5817,6 +6533,23 @@ mod tests {
                 Entry::Row(3, Some(8), None),
             ]
         );
+    }
+
+    #[test]
+    fn study_rows_follow_the_chosen_branch_from_a_black_to_move_fen() {
+        let mut game = Game::default();
+        game.tags = vec![("FEN".into(), "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 12".into())];
+        let m = |san: &str| Token::Move(san.into());
+        game.tokens = vec![m("e5"), Token::Open, m("c5"), m("Nf3"), Token::Close, m("Bc4")];
+        let replay = game.replay().unwrap();
+        let branches = &replay.nodes[0].children;
+        for &id in branches {
+            let reply = replay.next(id).unwrap();
+            assert_eq!(study_rows(&replay, id), [
+                Entry::Row(12, None, Some(id)), Entry::Row(13, Some(reply), None),
+            ]);
+        }
+        assert_eq!(branches.len(), 2);
     }
 
     #[test]
@@ -5989,17 +6722,83 @@ mod tests {
 const EVENT_ROW_HEIGHT: f32 = 58.0;
 const CARD_SAGE: Color32 = Color32::from_rgb(106, 135, 108);
 
-fn library_tab(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let label = RichText::new(label).size(13.0).color(if selected { GREEN } else { MUTED });
-    let response = ui.add(egui::Button::selectable(selected, label).frame(false));
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().hline(
-            response.rect.x_range(),
-            response.rect.bottom(),
-            egui::Stroke::new(if selected { 2.0_f32 } else { 1.0 }, GREEN),
-        );
-    }
+fn library_search(ui: &mut egui::Ui, query: &mut String, events: bool) -> egui::Response {
+    let placeholder = if events {
+        "Search events…"
+    } else if ui.available_width() < 255.0 {
+        "Search games…"
+    } else {
+        "Search players, events, notes…"
+    };
+    let response = ui.add(egui::TextEdit::singleline(query)
+        .id_salt(("library search", events))
+        .hint_text(RichText::new(placeholder).color(MUTED))
+        .desired_width(f32::INFINITY)
+        .margin(egui::Margin { left: 35, right: 9, top: 9, bottom: 9 }));
+    let center = response.rect.left_center() + Vec2::new(16.0, -1.0);
+    let stroke = egui::Stroke::new(1.35_f32, MUTED);
+    ui.painter().circle_stroke(center, 4.4, stroke);
+    ui.painter().line_segment([center + Vec2::splat(3.2), center + Vec2::splat(6.5)], stroke);
     response
+}
+
+fn library_tab(ui: &mut egui::Ui, width: f32, favourites: bool, selected: bool) -> egui::Response {
+    let label = if favourites { "Favourites" } else { "All games" };
+    let mut text = egui::text::LayoutJob::default();
+    if favourites {
+        text.append("★ ", 0.0, egui::TextFormat::simple(egui::FontId::proportional(15.0), LIBRARY_GOLD));
+    }
+    text.append(label, 0.0, egui::TextFormat::simple(
+        if selected { desk_bold(14.0) } else { egui::FontId::proportional(14.0) },
+        if selected { INK } else { MUTED },
+    ));
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label));
+    let painter = ui.painter();
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 3, LIBRARY_CARD);
+    }
+    let text = painter.layout_job(text);
+    painter.galley(rect.center() - text.size() / 2.0, text, INK);
+    let stroke = if selected || response.has_focus() {
+        egui::Stroke::new(2.0_f32, INK)
+    } else {
+        egui::Stroke::new(1.0_f32, LIBRARY_RULE)
+    };
+    painter.hline(rect.x_range(), rect.bottom() - 1.0, stroke);
+    response
+}
+
+fn library_source(ui: &mut egui::Ui, selected: &mut String, sources: &[(String, i64)]) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(12.0, 8.0);
+        egui::ComboBox::from_id_salt("library source")
+            .width(ui.available_width())
+            .selected_text(if selected.is_empty() { "All PGN files" } else { selected.as_str() })
+            .truncate()
+            .icon(|ui, rect, _, _| {
+                let center = rect.center();
+                ui.painter().add(egui::Shape::line(vec![
+                    center + Vec2::new(-4.0, -2.0), center + Vec2::new(0.0, 2.0), center + Vec2::new(4.0, -2.0),
+                ], egui::Stroke::new(1.4_f32, MUTED)));
+            })
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(selected.is_empty(), "All PGN files").clicked() {
+                    changed = !selected.is_empty();
+                    selected.clear();
+                }
+                for (source, count) in sources {
+                    if ui.add(egui::Button::selectable(selected == source, format!("{source} · {count}")).truncate())
+                        .on_hover_text(source).clicked()
+                    {
+                        changed = selected != source;
+                        selected.clone_from(source);
+                    }
+                }
+            });
+    });
+    changed
 }
 
 fn library_filter_chip(ui: &mut egui::Ui, kind: &str, value: &str) -> bool {
@@ -6161,44 +6960,21 @@ fn game_row(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Resp
     let black = if display_name(&row.black) { row.black.as_str() } else { "?" };
     let titled = !row.title.is_empty();
     let show_names = !titled || white != "?" || black != "?";
-    let title = titled.then_some(row.title.as_str());
-    let event = display_name(&row.event).then_some(row.event.as_str());
     let date = pretty_date(&row.date);
+    let year = row.date.split('.').next().filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()));
+    // A card without players is a study; its line count is stored, not worked out here.
+    let lines = (white == "?" && black == "?" && row.lines > 0)
+        .then(|| format!("{} line{}", row.lines, if row.lines == 1 { "" } else { "s" }));
+    let meta = [lines.as_deref(), year, display_name(&row.eco).then_some(row.eco.as_str())]
+        .into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let score = match row.result.as_str() {
         "1/2-1/2" => "½–½",
-        "1-0" => "1–0",
-        "0-1" => "0–1",
-        "*" => "",
+        "*" | "?" => "",
         score => score,
     };
-
     let width = ui.available_width();
-    let painter = ui.painter().clone();
-    let score = card_text(&painter, score, 12.0, GREEN, 50.0, 1);
-    let star_space = if row.starred { 17.0 } else { 0.0 };
-    let score_space = if score.is_empty() { 0.0 } else { score.size().x + 9.0 };
-    let content_width = width - 18.0;
-    let top_width = (content_width - star_space - score_space).max(24.0);
-
-    let title = title.map(|title| card_text(&painter, title, 14.0, INK, top_width, 1));
-    let name_width = if titled { content_width } else { top_width };
-    let names = show_names.then(|| {
-        let white = card_text(&painter, white, 13.0, INK, name_width - 13.0, 1);
-        let black = card_text(&painter, black, 13.0, INK, name_width - 13.0, 1);
-        (white, black)
-    });
-    let one_line = names.as_ref().is_some_and(|(white, black)| {
-        !white.elided && !black.elided && white.size().x + black.size().x + 35.0 <= name_width
-    });
-    let date = date.map(|date| card_text(&painter, &date, 11.0, MUTED, content_width, 1));
-    let date_space = date.as_ref().map_or(0.0, |date| date.size().x + 10.0);
-    let event = event.map(|event| card_text(&painter, event, 11.0, MUTED, content_width - date_space, 1));
-    let title_height = title.as_ref().map_or(0.0, |title| title.size().y + 2.0);
-    let names_height = names.as_ref().map_or(0.0, |(white, black)| {
-        if one_line { white.size().y.max(black.size().y) } else { white.size().y + black.size().y + 1.0 }
-    });
-    let meta_height = date.as_ref().or(event.as_ref()).map_or(0.0, |meta| meta.size().y + 3.0);
-    let (_, rect) = ui.allocate_space(Vec2::new(width, 14.0 + title_height + names_height + meta_height));
+    let height = 86.0 + if titled && show_names { 20.0 } else { 0.0 };
+    let (_, rect) = ui.allocate_space(Vec2::new(width, height));
     let response = ui.interact(rect, ui.make_persistent_id(row.id), egui::Sense::click());
     let details = || {
         [
@@ -6207,7 +6983,7 @@ fn game_row(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Resp
             show_names.then_some(white),
             show_names.then_some(black),
             Some(row.event.as_str()),
-            date.as_ref().map(|date| date.text()),
+            date.as_deref(),
             Some(row.eco.as_str()),
             Some(row.result.as_str()),
             (!row.labels.is_empty()).then(|| row.labels.join(", ")).as_deref(),
@@ -6218,45 +6994,57 @@ fn game_row(ui: &mut egui::Ui, row: &library::Row, selected: bool) -> egui::Resp
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    paint_library_row(&painter, &response, selected);
+    let painter = ui.painter();
+    let fill = if selected { LIBRARY_SELECTION } else if response.hovered() { LIBRARY_FIELD } else { LIBRARY_CARD };
+    let border = if selected || response.has_focus() { GREEN } else { LIBRARY_RULE };
+    painter.rect(rect, 6, fill, egui::Stroke::new(1.2_f32, border), egui::StrokeKind::Inside);
 
-    let left = rect.left() + 9.0;
-    let right = rect.right() - 9.0;
-    let top = rect.top() + 7.0;
+    let left = rect.left() + 13.0;
+    let right = rect.right() - 13.0;
+    let top = rect.top() + 12.0;
+    let star = if row.starred { "★" } else { "☆" };
+    let star_color = if row.starred { LIBRARY_GOLD } else { MUTED.gamma_multiply(0.55) };
+    painter.text(egui::pos2(right, top + 9.0), egui::Align2::RIGHT_CENTER, star, egui::FontId::proportional(17.0), star_color);
+    let mut first_line_end = right - 22.0;
     if !score.is_empty() {
-        painter.galley(egui::pos2(right - score.size().x, top), score, GREEN);
+        let text = card_text_in(painter, score, desk_bold(12.0), INK, width * 0.25, 1);
+        let badge = egui::Rect::from_min_size(
+            egui::pos2(first_line_end - text.size().x - 12.0, top),
+            Vec2::new(text.size().x + 12.0, 19.0),
+        );
+        painter.rect(badge, 4, Color32::from_white_alpha(64), egui::Stroke::new(1.0_f32, Color32::from_black_alpha(52)), egui::StrokeKind::Inside);
+        painter.galley(badge.center() - text.size() / 2.0, text, INK);
+        first_line_end = badge.left() - 6.0;
     }
-    if row.starred {
-        painter.text(egui::pos2(right - score_space, top), egui::Align2::RIGHT_TOP, "★", egui::FontId::proportional(13.0), RIBBON);
-    }
-    if let Some(title) = title {
+    if titled {
+        let title = card_text(painter, &row.title, 14.5, INK, first_line_end - left, 1);
         painter.galley(egui::pos2(left, top), title, INK);
     }
-    if let Some((white, black)) = names {
-        let y = top + title_height;
-        let (black_x, black_y) = if one_line {
-            (left + white.size().x + 22.0, y)
-        } else {
-            (left, y + white.size().y + 1.0)
-        };
-        for (name, x, y, marker) in [(white, left, y, LIBRARY_PAPER), (black, black_x, black_y, GREEN)] {
-            painter.circle(egui::pos2(x + 4.0, y + name.size().y / 2.0), 3.0, marker, egui::Stroke::new(1.0_f32, CARD_SAGE));
-            painter.galley(egui::pos2(x + 13.0, y), name, INK);
+    if show_names {
+        let y = top + if titled { 20.0 } else { 0.0 };
+        for (name, y, end, marker) in [
+            (white, y, if titled { right } else { first_line_end }, LIBRARY_FIELD),
+            (black, y + 20.0, right, INK),
+        ] {
+            let text = card_text(painter, name, 14.5, INK, end - left - 15.0, 1);
+            painter.circle(egui::pos2(left + 4.0, y + text.size().y / 2.0), 3.4, marker, egui::Stroke::new(1.45_f32, INK));
+            painter.galley(egui::pos2(left + 15.0, y), text, INK);
         }
     }
-    let meta_y = top + title_height + names_height + 3.0;
-    if let Some(event) = event {
-        painter.galley(egui::pos2(left, meta_y), event, MUTED);
+    let meta = card_text(painter, &meta, 12.5, MUTED, width * 0.45, 1);
+    let meta_left = right - meta.size().x;
+    let y = rect.bottom() - 27.0;
+    if display_name(&row.event) {
+        let event = card_text(painter, &row.event, 12.5, MUTED, meta_left - left - 6.0, 1);
+        painter.galley(egui::pos2(left, y), event, MUTED);
     }
-    if let Some(date) = &date {
-        painter.galley(egui::pos2(right - date.size().x, meta_y), date.clone(), MUTED);
-    }
+    painter.galley(egui::pos2(meta_left, y), meta, MUTED);
     response.on_hover_text(details())
 }
 
 #[cfg(test)]
 #[test]
-fn library_game_row_reflows_without_overlapping_text() {
+fn library_game_card_stacks_players_and_keeps_metadata_visible() {
     let row = library::Row {
         id: 1,
         title: String::new(),
@@ -6267,12 +7055,13 @@ fn library_game_row_reflows_without_overlapping_text() {
         eco: "B01".into(),
         result: "1/2-1/2".into(),
         starred: true,
+        lines: 1,
         labels: vec!["Review".into()],
         folder_path: None,
     };
-    let mut heights = Vec::new();
-    for width in [212.0, 400.0] {
+    for width in [196.0, 262.0, 600.0] {
         let ctx = egui::Context::default();
+        Font::Inter.apply(&ctx);
         let mut rect = egui::Rect::NOTHING;
         let output = ctx.run(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 200.0))),
@@ -6283,12 +7072,16 @@ fn library_game_row_reflows_without_overlapping_text() {
             });
         });
         assert_eq!(rect.width(), width);
-        heights.push(rect.height());
+        assert_eq!(rect.height(), 86.0);
         let text: Vec<_> = output.shapes.iter().filter_map(|shape| {
             if let egui::Shape::Text(text) = &shape.shape { Some(text) } else { None }
         }).collect();
         assert_eq!(text.len(), 6);
-        assert!(text.iter().any(|text| text.galley.text() == "29 Nov 2026" && !text.galley.elided));
+        let white = text.iter().find(|t| t.galley.text() == row.white).unwrap();
+        let black = text.iter().find(|t| t.galley.text() == row.black).unwrap();
+        assert_eq!(white.pos.x, black.pos.x);
+        assert!(white.pos.y < black.pos.y);
+        assert!(text.iter().any(|text| text.galley.text() == "2026 · B01" && !text.galley.elided));
         for (index, shape) in text.iter().enumerate() {
             let bounds = shape.visual_bounding_rect();
             assert!(rect.contains_rect(bounds), "{:?} escapes the row", shape.galley.text());
@@ -6297,7 +7090,6 @@ fn library_game_row_reflows_without_overlapping_text() {
             }
         }
     }
-    assert!(heights[0] > heights[1]);
 }
 
 /// Event, date and result under the game's heading, leaving out what PGN marks unknown; a titled game adds its players.
@@ -6341,12 +7133,108 @@ fn pretty_date(date: &str) -> Option<String> {
     })
 }
 
+/// Encodes equal-sized frames as a looping GIF, each shown for its delay in hundredths of a second. After the first,
+/// a frame holds only the box of pixels that changed, the rest transparent, so a move costs little more than its squares.
+fn encode_gif(frames: &[egui::ColorImage], delays: &[u16]) -> Result<Vec<u8>, gif::EncodingError> {
+    let [w, h] = frames[0].size;
+    let mut out = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut out, w as u16, h as u16, &[])?;
+    encoder.set_repeat(gif::Repeat::Infinite)?;
+    let mut previous: Option<&egui::ColorImage> = None;
+    for (image, &delay) in frames.iter().zip(delays) {
+        let same = |i: usize| previous.is_some_and(|p| p.pixels[i] == image.pixels[i]);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if !same(y * w + x) {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                }
+            }
+        }
+        if x0 >= x1 {
+            // Nothing changed: one transparent pixel still holds the delay.
+            (x0, y0, x1, y1) = (0, 0, 1, 1);
+        }
+        let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                rgba.extend_from_slice(&if same(i) { [0; 4] } else { image.pixels[i].to_array() });
+            }
+        }
+        let mut frame = gif::Frame::from_rgba_speed((x1 - x0) as u16, (y1 - y0) as u16, &mut rgba, 10);
+        (frame.left, frame.top, frame.delay, frame.dispose) = (x0 as u16, y0 as u16, delay, gif::DisposalMethod::Keep);
+        encoder.write_frame(&frame)?;
+        previous = Some(image);
+    }
+    drop(encoder);
+    Ok(out)
+}
+
+/// Puts a GIF on the clipboard as a file, which chat apps paste still animated, and as GIF data for apps that read images.
+fn copy_gif(name: &str, gif: &[u8]) -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join("chesslib-gif");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    std::fs::write(&path, gif)?;
+    let item = objc2_app_kit::NSPasteboardItem::new();
+    item.setData_forType(&NSData::with_bytes(gif), ns_string!("com.compuserve.gif"));
+    if let Some(url) = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())).absoluteString() {
+        item.setString_forType(&url, ns_string!("public.file-url"));
+    }
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    let items = objc2_foundation::NSArray::from_retained_slice(&[objc2::runtime::ProtocolObject::from_retained(item)]);
+    if pasteboard.writeObjects(&items) { Ok(()) } else { Err(std::io::Error::other("the clipboard refused the GIF")) }
+}
+
+#[cfg(test)]
+#[test]
+fn gif_frames_after_the_first_hold_only_what_changed() {
+    let first = egui::ColorImage::filled([4, 3], Color32::RED);
+    let mut second = first.clone();
+    second.pixels[4 + 2] = Color32::BLUE;
+    let gif = encode_gif(&[first.clone(), second, first], &[100, 100, 300]).unwrap();
+    let mut decoder = gif::DecodeOptions::new().read_info(gif.as_slice()).unwrap();
+    let mut boxes = Vec::new();
+    while let Some(frame) = decoder.read_next_frame().unwrap() {
+        boxes.push((frame.left, frame.top, frame.width, frame.height, frame.delay));
+    }
+    assert_eq!(boxes, [(0, 0, 4, 3, 100), (2, 1, 1, 1, 100), (2, 1, 1, 1, 300)]);
+}
+
 /// Pasted text as PGN: a bare FEN (a puzzle, say) becomes a game starting from that position.
 pub fn pasted_pgn(text: String) -> String {
     match text.trim().parse::<Fen>() {
         Ok(_) => format!("[SetUp \"1\"]\n[FEN \"{}\"]\n\n*\n", text.trim()),
         Err(_) => text,
     }
+}
+
+/// The game id in a lichess game link (lichess.org/AbCd1234 or lichess.org/game/AbCd1234, with an optional player id, /black, #ply or ?query).
+fn lichess_id(text: &str) -> Option<String> {
+    let text = text.trim();
+    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")).unwrap_or(text);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest).strip_prefix("lichess.org/")?;
+    let rest = rest.strip_prefix("game/").unwrap_or(rest);
+    let rest = rest.strip_prefix("export/").unwrap_or(rest);
+    let segment = rest.split(['/', '#', '?']).next()?;
+    // A game id is 8 characters; a player's own link appends 4 more.
+    ((segment.len() == 8 || segment.len() == 12) && segment.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| segment[..8].to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn lichess_links_give_game_ids() {
+    assert_eq!(lichess_id(" https://lichess.org/q7ZvsdUF\n").as_deref(), Some("q7ZvsdUF"));
+    assert_eq!(lichess_id("lichess.org/q7ZvsdUFab12/black#32").as_deref(), Some("q7ZvsdUF"));
+    assert_eq!(lichess_id("https://www.lichess.org/q7ZvsdUF?foo=1").as_deref(), Some("q7ZvsdUF"));
+    assert_eq!(lichess_id("https://lichess.org/game/88SoO4WZ/black#105").as_deref(), Some("88SoO4WZ"));
+    assert_eq!(lichess_id("https://lichess.org/game/export/88SoO4WZ").as_deref(), Some("88SoO4WZ"));
+    assert_eq!(lichess_id("https://lichess.org/study/abcdEFGH"), None);
+    assert_eq!(lichess_id("https://lichess.org/q7Zv$dUF"), None);
+    assert_eq!(lichess_id("1. e4 e5 *"), None);
 }
 
 #[cfg(test)]
@@ -6401,8 +7289,8 @@ fn folder_picker(ui: &mut egui::Ui, folders: &[library::Folder]) -> Option<Optio
 }
 
 /// A horizontal rule that resizes the area above it when dragged; the height is kept in user defaults under `key`.
-fn resize_rule(ui: &mut egui::Ui, height: &mut f32, range: std::ops::RangeInclusive<f32>, key: &NSString) {
-    let (rule, drag) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), egui::Sense::drag());
+fn resize_rule(ui: &mut egui::Ui, height: &mut f32, range: std::ops::RangeInclusive<f32>, key: &NSString) -> bool {
+    let (rule, drag) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), egui::Sense::drag());
     let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     if drag.dragged() {
         // Start from what is shown, so a height above the range's end has no dead zone.
@@ -6411,9 +7299,10 @@ fn resize_rule(ui: &mut egui::Ui, height: &mut f32, range: std::ops::RangeInclus
     if drag.drag_stopped() {
         NSUserDefaults::standardUserDefaults().setDouble_forKey(*height as _, key);
     }
-    let color = if drag.hovered() || drag.dragged() { BEVEL } else { FOLD };
-    ui.painter().hline(rule.x_range(), rule.center().y, egui::Stroke::new(1.0_f32, color));
-    ui.painter().rect_filled(egui::Rect::from_center_size(rule.center(), Vec2::new(32.0, 5.0)), 3, color);
+    if drag.hovered() || drag.dragged() {
+        ui.painter().hline(rule.x_range(), rule.center().y, egui::Stroke::new(1.0_f32, BEVEL));
+    }
+    drag.dragged()
 }
 
 /// A tag's colour, the same on every run: muted inks that sit on the paper.

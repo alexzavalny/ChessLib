@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 anyhow = "1"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+gif = "0.14"
 pgn-reader = "0.29.1"
 shakmaty = "0.30.2"
 rusqlite = { version = "0.38", features = ["bundled"] }
@@ -17,8 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSSound"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSString", "NSUserDefaults"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSCell", "NSMenuItem", "NSResponder", "NSSound", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSUserDefaults"] }
 
 [dev-dependencies]
 tempfile = "3"
