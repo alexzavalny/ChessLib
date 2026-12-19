@@ -747,6 +747,8 @@ pub struct App {
     /// The analysis of this position finished (at the max depth, say), so continuous analysis waits for the position to change.
     analysis_done: bool,
     engine_settings_open: bool,
+    /// The line tree is open; true once it has scrolled to the current move.
+    line_tree: Option<bool>,
     /// Height of the move list, set by dragging the rule below it.
     moves_height: f32,
     full_move_tree: bool,
@@ -926,6 +928,7 @@ impl App {
             analysis_error: None,
             continuous: false,
             engine_settings_open: false,
+            line_tree: None,
             review_job: None,
             review_game: None,
             review_progress: (0, 0),
@@ -1916,7 +1919,7 @@ impl App {
                     }
                 }
                 let squares = egui::Rect::from_min_size(origin, Vec2::splat(cell * 8.0));
-                mini_board(ui.painter(), &self.board_art, squares, &editor.setup.board, self.flipped);
+                mini_board(ui.painter(), &self.board_art, squares, &editor.setup.board, self.flipped, None);
                 ui.vertical(|ui| {
                     ui.set_width(280.0);
                     for color in [Color::White, Color::Black] {
@@ -2135,6 +2138,206 @@ impl App {
             && replay.nodes[child].position.is_some()
         {
             self.current = child;
+        }
+    }
+
+    /// The line tree: every line of the open game as a column, each move a node at its ply, beside a
+    /// board that shows the hovered move. Clicking a move zooms in so it becomes the top; clicking the top
+    /// zooms out a move. Right-clicking offers to go to the move or delete it.
+    fn line_tree(&mut self, ctx: &egui::Context) {
+        const COLUMN: f32 = 78.0;
+        const ROW: f32 = 28.0;
+        let Some(scrolled) = self.line_tree else { return };
+        let Some(replay) = &self.replay else {
+            self.line_tree = None;
+            return;
+        };
+        // The zoomed-in move is kept as its moves from the start, which survive the renumbering a delete
+        // brings; if it is gone the tree shows the deepest move still there.
+        let (root_id, last_id, glide_id) = (egui::Id::new("line-tree-root"), egui::Id::new("line-tree-last"), egui::Id::new("line-tree-glide"));
+        let mut root = 0;
+        for san in ctx.data(|d| d.get_temp::<Vec<String>>(root_id)).unwrap_or_default() {
+            let Some(&child) = replay.nodes[root].children.iter().find(|&&c| replay.nodes[c].san == san) else { break };
+            root = child;
+        }
+        let columns = tree_columns(replay, root);
+        let in_tree: Vec<usize> = (0..replay.nodes.len()).filter(|&n| columns[n].is_some()).collect();
+        let column_count = columns.iter().flatten().max().map_or(1, |c| c + 1);
+        let top = replay.nodes[root].ply;
+        let plies = in_tree.iter().map(|&n| replay.nodes[n].ply - top).max().unwrap_or(0) + 1;
+        let lines = in_tree.iter().filter(|&&n| n > 0 && replay.nodes[n].children.is_empty()).count();
+        let screen = ctx.content_rect();
+        let size = Vec2::new((screen.width() - 96.0).clamp(480.0, 1500.0), (screen.height() - 150.0).clamp(280.0, 900.0));
+        let side = (size.x * 0.3).clamp(200.0, 340.0);
+        let (mut hovered, mut chosen, mut zoom, mut delete, mut close) = (None, None, None, None, false);
+        // The last hovered move stays on the preview board, so moving between moves never flashes the current one.
+        let last = ctx.data(|d| d.get_temp::<usize>(last_id)).filter(|&n| n < replay.nodes.len());
+        let modal = egui::Modal::new(egui::Id::new("line-tree")).show(ctx, |ui| {
+            ui.set_width(size.x);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Line tree").font(desk_bold(19.0)));
+                let plural = if lines == 1 { "" } else { "s" };
+                let from = if root > 0 { format!(" from {}", move_label(replay, root, true)) } else { String::new() };
+                let hint = format!("{lines} line{plural}{from} · click a move to zoom in, the top one to zoom out · right-click to go there or delete");
+                ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button("Done").clicked();
+                    if root > 0 && ui.button("Whole tree").clicked() {
+                        zoom = Some(0);
+                    }
+                });
+            });
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui(Vec2::new(size.x - side - 16.0, size.y), |ui| {
+                    egui::ScrollArea::both().id_salt("line-tree").auto_shrink(false).show_viewport(ui, |ui, viewport| {
+                        let origin = ui.max_rect().min;
+                        ui.allocate_rect(egui::Rect::from_min_size(origin, Vec2::new(column_count as f32 * COLUMN + 8.0, plies as f32 * ROW + 8.0)), egui::Sense::hover());
+                        let node_rect = |node: usize| egui::Rect::from_min_size(
+                            origin + Vec2::new(columns[node].unwrap_or(0) as f32 * COLUMN + 4.0, (replay.nodes[node].ply - top) as f32 * ROW + 4.0),
+                            Vec2::new(COLUMN - 12.0, ROW - 8.0),
+                        );
+                        // On opening, show the current move; after a zoom, the new top.
+                        if !scrolled {
+                            ui.scroll_to_rect(node_rect(if root == 0 { self.current } else { root }), Some(egui::Align::Center));
+                        }
+                        let visible = viewport.translate(origin.to_vec2()).expand(COLUMN);
+                        // A move is numbered when it is White's, opens its column, or is the game's first.
+                        let label = |node: usize| match replay.nodes[node].parent {
+                            None => "Start".to_owned(),
+                            Some(parent) => move_label(replay, node, columns[node] != columns[parent] || parent == 0),
+                        };
+                        let shown: Vec<usize> = in_tree.iter().copied().filter(|&n| visible.intersects(node_rect(n))).collect();
+                        for &node in &shown {
+                            let response = ui.interact(node_rect(node), egui::Id::new(("line-tree-node", node)), egui::Sense::click());
+                            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label(node)));
+                            if response.hovered() {
+                                hovered = Some(node);
+                            }
+                            if response.clicked() {
+                                zoom = if node == root { replay.nodes[root].parent } else { Some(node) };
+                            }
+                            let menu = response.context_menu(|ui| {
+                                if ui.button("Go to this move").clicked() {
+                                    chosen = Some(node);
+                                    ui.close();
+                                }
+                                if node > 0 && ui.button("Delete from here").on_hover_text("Remove this move and everything after it, with their notes").clicked() {
+                                    delete = Some(node);
+                                    ui.close();
+                                }
+                            });
+                            // Keep showing the right-clicked move while its menu is open.
+                            if menu.is_some() && hovered.is_none() {
+                                hovered = Some(node);
+                            }
+                        }
+                        // The way from the start to the shown move is drawn in green.
+                        let path: HashSet<usize> = moves_to(replay, hovered.or(last).unwrap_or(self.current)).into_iter().chain([0]).collect();
+                        let painter = ui.painter();
+                        let rule = egui::Stroke::new(1.2_f32, Color32::from_rgb(201, 184, 160));
+                        let way = egui::Stroke::new(2.4_f32, GREEN);
+                        for &node in &in_tree {
+                            let rect = node_rect(node);
+                            // Side lines leave along a rail just under their parent, then drop into their column.
+                            let rail = rect.bottom() + 4.0;
+                            for (i, &child) in replay.nodes[node].children.iter().enumerate() {
+                                let to = node_rect(child).center_top();
+                                let stroke = if path.contains(&child) { way } else { rule };
+                                let points = if i == 0 { vec![rect.center_bottom(), to] } else { vec![egui::pos2(rect.center().x, rail), egui::pos2(to.x, rail), to] };
+                                if visible.intersects(egui::Rect::from_points(&points)) {
+                                    painter.add(egui::Shape::line(points, stroke));
+                                }
+                            }
+                        }
+                        for node in shown {
+                            let rect = node_rect(node);
+                            let (fill, stroke) = if node == self.current {
+                                (LIBRARY_SELECTION, egui::Stroke::new(1.5_f32, GREEN))
+                            } else if Some(node) == hovered {
+                                (Color32::from_rgb(244, 232, 220), egui::Stroke::new(1.5_f32, PRACTICE_BRONZE))
+                            } else {
+                                (Color32::from_rgb(251, 246, 239), if path.contains(&node) { egui::Stroke::new(1.2_f32, GREEN) } else { rule })
+                            };
+                            painter.rect(rect, 5, fill, stroke, egui::StrokeKind::Inside);
+                            let font = |size| if columns[node] == Some(0) { desk_bold(size) } else { egui::FontId::proportional(size) };
+                            let label = label(node);
+                            let mut galley = painter.layout_no_wrap(label.clone(), font(12.0), INK);
+                            // A long move like "12…Qxf7+" takes a smaller size to stay inside its box.
+                            if galley.size().x > rect.width() - 4.0 {
+                                galley = painter.layout_no_wrap(label, font(10.0), INK);
+                            }
+                            painter.galley(rect.center() - galley.size() * 0.5, galley, INK);
+                        }
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(side);
+                    let focus = hovered.or(last).unwrap_or(self.current);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+                    if let Some(position) = &replay.nodes[focus].position {
+                        // The preview glides from the board it showed before, as the main board does.
+                        let board = position.board();
+                        let stored = ui.data(|d| d.get_temp::<(shakmaty::Board, shakmaty::Board, Instant)>(glide_id));
+                        let (shown, mut before, mut started) = stored.unwrap_or_else(|| (board.clone(), board.clone(), Instant::now()));
+                        if shown != *board {
+                            (before, started) = (shown, Instant::now());
+                        }
+                        let t = started.elapsed().as_secs_f32() / SLIDE;
+                        if t < 1.0 {
+                            ui.ctx().request_repaint();
+                        }
+                        mini_board(ui.painter(), &self.board_art, rect, board, self.flipped, (t < 1.0).then_some((&before, t)));
+                        ui.data_mut(|d| d.insert_temp(glide_id, (board.clone(), before, started)));
+                        if let Some(movement) = practice::book_move(replay, focus) {
+                            let cell = side / 8.0;
+                            let center = |square: Square| {
+                                let (file, rank) = (u32::from(square.file()) as f32, u32::from(square.rank()) as f32);
+                                let (col, row) = if self.flipped { (7.0 - file, rank) } else { (file, 7.0 - rank) };
+                                rect.min + Vec2::new((col + 0.5) * cell, (row + 0.5) * cell)
+                            };
+                            let color = Color32::from_rgba_unmultiplied(120, 80, 40, 190);
+                            paint_arrow(ui.painter(), center(movement.from().unwrap_or(movement.to())), center(move_destination(movement)), color, cell * 0.36, cell * 0.13, cell * 0.2);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let text = moves_to(replay, focus).iter().enumerate().map(|(i, &n)| move_label(replay, n, i == 0)).collect::<Vec<_>>().join(" ");
+                    ui.add(egui::Label::new(RichText::new(if text.is_empty() { "Starting position".into() } else { text }).size(12.5)).wrap());
+                    if let Some(note) = self.loaded.as_ref().and_then(|l| l.notes.get(&focus)).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                        ui.add(egui::Label::new(RichText::new(note).size(12.5).color(MUTED)).wrap());
+                    }
+                });
+            });
+        });
+        if let Some(node) = zoom {
+            let sans: Vec<String> = moves_to(replay, node).into_iter().map(|n| replay.nodes[n].san.clone()).collect();
+            ctx.data_mut(|d| d.insert_temp(root_id, sans));
+        }
+        match (hovered, delete) {
+            // Node numbers change once the move is deleted.
+            (_, Some(_)) => ctx.data_mut(|d| d.remove::<usize>(last_id)),
+            (Some(node), None) => ctx.data_mut(|d| d.insert_temp(last_id, node)),
+            (None, None) => {}
+        }
+        if let Some(node) = chosen {
+            self.current = node;
+            self.line_tree = None;
+        } else if let Some(node) = delete {
+            // The usual "Delete from here" confirmation opens on top; the tree stays to show the result.
+            self.delete_from = Some(node);
+            self.line_tree = Some(true);
+        } else if close || modal.should_close() {
+            self.line_tree = None;
+        } else {
+            // A zoom scrolls to the new top on the next frame.
+            self.line_tree = Some(scrolled && zoom.is_none());
+        }
+        // The next opening starts from the whole tree and the current move.
+        if self.line_tree.is_none() {
+            ctx.data_mut(|d| {
+                d.remove::<Vec<String>>(root_id);
+                d.remove::<usize>(last_id);
+                d.remove::<(shakmaty::Board, shakmaty::Board, Instant)>(glide_id);
+            });
         }
     }
 
@@ -3230,6 +3433,10 @@ impl App {
                                                 self.scrolled_node = None;
                                                 ui.close();
                                             }
+                                            if ui.button("Line tree…").on_hover_text("Every line at once · T").clicked() {
+                                                self.line_tree = Some(false);
+                                                ui.close();
+                                            }
                                             if self.current > 0 {
                                                 ui.separator();
                                                 ui.label("Position tags");
@@ -3433,16 +3640,18 @@ impl App {
                         if self.play.is_none() && saved && keyed(ui.add(egui::Button::new(RichText::new(if starred { "★" } else { "☆" }).color(if starred { RIBBON } else { MUTED }))), CMD, egui::Key::D, "Favourite this game") {
                             self.save_meta(move |l| l.starred = !starred);
                         }
-                        if self.pending() {
-                            if ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(GREEN)).on_hover_text("Save your changes to this game · ⌘S").clicked() {
-                                self.save();
-                            }
-                            if ui.button("Discard").on_hover_text("Go back to the last saved version").clicked() {
-                                self.discard();
-                            }
-                        }
                         if self.play.is_none() && ui.button("New board").on_hover_text("A fresh, unsaved board · ⌘N").clicked() {
                             self.new_board();
+                        }
+                        // Save/Discard always take their space (hidden when clean) so the row never rewraps and the board never jumps.
+                        if self.play.is_none() && saved {
+                            let pending = self.pending();
+                            if ui.add_visible(pending, egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(GREEN)).on_hover_text("Save your changes to this game · ⌘S").clicked() {
+                                self.save();
+                            }
+                            if ui.add_visible(pending, egui::Button::new("Discard")).on_hover_text("Go back to the last saved version").clicked() {
+                                self.discard();
+                            }
                         }
                     });
                     if !subtitle.is_empty() {
@@ -3581,8 +3790,6 @@ impl App {
             let draw_piece = |piece: shakmaty::Piece, at: egui::Pos2| {
                 painter.image(self.board_art.pieces.id(), egui::Rect::from_center_size(at, Vec2::splat(cell)), piece_uv(piece), Color32::WHITE);
             };
-            // Each piece that arrived on a square glides from the nearest square it left.
-            const SLIDE: f32 = 0.2;
             let mut sliding = Vec::new();
             let mut progress = 1.0;
             if let Some((node, started)) = self.slide
@@ -3591,12 +3798,7 @@ impl App {
             {
                 let t = started.elapsed().as_secs_f32() / SLIDE;
                 progress = 1.0 - (1.0 - t).powi(3);
-                let (old, new) = (before.board(), pos.board());
-                for (to, piece) in new.clone() {
-                    if old.piece_at(to) == Some(piece) { continue; }
-                    let from = old.clone().into_iter().filter(|&(s, p)| p == piece && new.piece_at(s) != Some(piece)).map(|(s, _)| s).min_by_key(|s| s.distance(to));
-                    if let Some(from) = from { sliding.push((piece, from, to, old.piece_at(to))); }
-                }
+                sliding = slides(before.board(), pos.board());
                 ctx.request_repaint();
             }
             for row in 0..8 { for col in 0..8 {
@@ -3964,6 +4166,9 @@ impl eframe::App for App {
                 self.play_setup = Some(NEW_PLAY);
             }
             self.follow_branch_key(ctx);
+            if plain(egui::Key::T) && self.replay.is_some() && self.play.is_none() {
+                self.line_tree = Some(false);
+            }
             if plain(egui::Key::L) && self.engine_path.is_some() {
                 self.continuous = !self.continuous;
                 self.analysis = None;
@@ -4221,6 +4426,7 @@ impl eframe::App for App {
         }
         self.engine_settings(ctx);
         self.board_image_dialog(ctx);
+        self.line_tree(ctx);
         if let Some((edit, mut name)) = self.folder_edit.take() {
             let (mut save, mut cancel) = (false, false);
             let modal = egui::Modal::new(egui::Id::new("folder")).show(ctx, |ui| {
@@ -4845,9 +5051,11 @@ fn practice_header(ui: &mut egui::Ui, art: &egui::TextureHandle, student: &str) 
 }
 
 fn practice_progress(ui: &mut egui::Ui, remaining: usize, total: usize) {
-    let fraction = remaining as f32 / total.max(1) as f32;
+    // Fills left to right as lines are done.
+    let done = total.saturating_sub(remaining);
+    let fraction = done as f32 / total.max(1) as f32;
     let count = ui.painter().layout_no_wrap(
-        format!("{remaining} / {total}"),
+        format!("{done} / {total}"),
         egui::FontId::proportional(12.0),
         MUTED,
     );
@@ -4866,7 +5074,7 @@ fn practice_progress(ui: &mut egui::Ui, remaining: usize, total: usize) {
         });
         ui.painter()
             .rect_filled(track, 4, Color32::from_rgb(238, 228, 216));
-        if remaining > 0 {
+        if done > 0 {
             let fill = egui::Rect::from_min_size(
                 track.min,
                 Vec2::new(track.width() * fraction, track.height()),
@@ -5561,7 +5769,7 @@ impl Sheet<'_> {
                 ui.set_max_width(184.0);
                 ui.label(RichText::new(replay.label(id)).strong());
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(184.0), egui::Sense::hover());
-                mini_board(ui.painter(), self.board_art, rect, position.board(), self.flipped);
+                mini_board(ui.painter(), self.board_art, rect, position.board(), self.flipped, None);
             }),
             None => response,
         };
@@ -5699,19 +5907,81 @@ fn scoresheet(replay: &Replay, notes: &crate::pgn::Notes) -> Vec<Entry> {
     entries
 }
 
+/// Each node's column in the line tree under `root`, None outside it: a move continues its parent's
+/// column when it is the first continuation, else it opens a new column right of all the columns before it.
+fn tree_columns(replay: &Replay, root: usize) -> Vec<Option<usize>> {
+    let (mut columns, mut last) = (vec![None; replay.nodes.len()], 0);
+    // Columns are taken in depth-first order, so a first continuation's whole subtree comes before its siblings.
+    let mut stack = vec![(root, Some(0))];
+    while let Some((node, column)) = stack.pop() {
+        let column = column.unwrap_or_else(|| {
+            last += 1;
+            last
+        });
+        columns[node] = Some(column);
+        let children = &replay.nodes[node].children;
+        stack.extend(children.iter().enumerate().rev().map(|(i, &child)| (child, (i == 0).then_some(column))));
+    }
+    columns
+}
+
+/// The moves from the start up to and including `node`.
+fn moves_to(replay: &Replay, node: usize) -> Vec<usize> {
+    let mut moves: Vec<usize> = std::iter::successors(Some(node), |&n| replay.nodes[n].parent).filter(|&n| n > 0).collect();
+    moves.reverse();
+    moves
+}
+
+/// A move as PGN writes it: "3.Nf3" for White, "3…Nf6" for Black when `number` asks for it, else "Nf6".
+fn move_label(replay: &Replay, node: usize, number: bool) -> String {
+    let half = replay.half_move(node);
+    let san = &replay.nodes[node].san;
+    match (half.is_multiple_of(2), number) {
+        (true, _) => format!("{}.{san}", half / 2 + 1),
+        (false, true) => format!("{}…{san}", half / 2 + 1),
+        (false, false) => san.clone(),
+    }
+}
+
 /// The board editor and move previews share the main board's square and piece art.
-fn mini_board(painter: &egui::Painter, board_art: &BoardArt, rect: egui::Rect, board: &shakmaty::Board, flipped: bool) {
+/// With `glide`, the pieces that moved since that board are `t` (0 to 1) of the way along their slide.
+fn mini_board(painter: &egui::Painter, board_art: &BoardArt, rect: egui::Rect, board: &shakmaty::Board, flipped: bool, glide: Option<(&shakmaty::Board, f32)>) {
     let cell = rect.width() / 8.0;
+    let sliding = glide.map(|(before, _)| slides(before, board)).unwrap_or_default();
+    let corner = |square: Square| {
+        let (file, rank) = (square.file() as usize, square.rank() as usize);
+        let (col, row) = if flipped { (7 - file, rank) } else { (file, 7 - rank) };
+        rect.min + Vec2::new(col as f32 * cell, row as f32 * cell)
+    };
     for row in 0..8 {
         for col in 0..8 {
             let (file, rank) = if flipped { (7 - col, row) } else { (col, 7 - row) };
+            let at = Square::new((rank * 8 + file) as u32);
             let square = egui::Rect::from_min_size(rect.min + Vec2::new(col as f32 * cell, row as f32 * cell), Vec2::splat(cell));
             board_art.paint_square(painter, square, [col, row], false, false);
-            if let Some(piece) = board.piece_at(Square::new((rank * 8 + file) as u32)) {
+            // A captured piece stays put until the capturer lands on it.
+            let shown = sliding.iter().find(|s| s.2 == at).map_or(board.piece_at(at), |s| s.3);
+            if let Some(piece) = shown {
                 painter.image(board_art.pieces.id(), square, piece_uv(piece), Color32::WHITE);
             }
         }
     }
+    let progress = glide.map_or(1.0, |(_, t)| 1.0 - (1.0 - t).powi(3));
+    for &(piece, from, to, _) in &sliding {
+        let at = corner(from) + (corner(to) - corner(from)) * progress;
+        painter.image(board_art.pieces.id(), egui::Rect::from_min_size(at, Vec2::splat(cell)), piece_uv(piece), Color32::WHITE);
+    }
+}
+
+/// How long a move takes to glide on a board, in seconds.
+const SLIDE: f32 = 0.2;
+
+/// Each piece that arrived on a square, with the nearest square it left and the piece it lands on.
+fn slides(old: &shakmaty::Board, new: &shakmaty::Board) -> Vec<(shakmaty::Piece, Square, Square, Option<shakmaty::Piece>)> {
+    new.clone().into_iter().filter(|&(to, piece)| old.piece_at(to) != Some(piece)).filter_map(|(to, piece)| {
+        let from = old.clone().into_iter().filter(|&(s, p)| p == piece && new.piece_at(s) != Some(piece)).map(|(s, _)| s).min_by_key(|s| s.distance(to))?;
+        Some((piece, from, to, old.piece_at(to)))
+    }).collect()
 }
 
 /// A small filled triangle pointing down (open) or right (folded); the fonts lack ▾ and ▸.
@@ -6373,6 +6643,91 @@ mod tests {
         play(&mut app, "Nf3");
         let labels = notes(&mut app);
         assert!(!labels.iter().any(|label| label == "Black matches White."));
+    }
+
+    #[test]
+    fn line_tree_puts_lines_in_columns_previews_hovered_moves_zooms_on_click_and_goes_or_deletes_on_right_click() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. e4 (1. d4 d5) e5 (1... c5 2. Nf3) 2. Nf3 (2. Bc4) *".as_bytes())
+            .read_game(&mut crate::pgn::Parser)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        app.show_scratch(game, None);
+        app.current = 0;
+        let replay = app.replay.as_ref().unwrap();
+        let sans = |nodes: &[usize]| nodes.iter().map(|&n| replay.nodes[n].san.clone()).collect::<Vec<_>>();
+        let columns = tree_columns(replay, 0);
+        let by_column = |column| sans(&(1..replay.nodes.len()).filter(|&n| columns[n] == Some(column)).collect::<Vec<_>>());
+        assert_eq!([by_column(0), by_column(1), by_column(2), by_column(3)], [vec!["e4", "e5", "Nf3"], vec!["Bc4"], vec!["c5", "Nf3"], vec!["d4", "d5"]]);
+        let d4 = replay.nodes[0].children[1];
+        let d5 = replay.nodes[d4].children[0];
+
+        app.line_tree = Some(false);
+        let screen = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let output = ctx.run(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ctx| app.line_tree(ctx));
+            output.shapes.into_iter().filter_map(|clipped| match clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos + text.galley.size() * 0.5)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        frame(&mut app, vec![]); // A new window's first frame only measures it.
+        let texts = frame(&mut app, vec![]);
+        for label in ["1.e4", "e5", "2.Nf3", "2.Bc4", "1…c5", "1.d4", "d5"] {
+            assert!(texts.iter().any(|t| t.0 == label), "{label} is missing");
+        }
+        // The leftmost text, so a move's box wins over the preview's line beside the tree.
+        let spot = |texts: &[(String, egui::Pos2)], label: &str| texts.iter().filter(|t| t.0 == label).map(|t| t.1).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let (at, below) = (spot(&texts, "1.d4"), spot(&texts, "d5"));
+        assert!((at.x - below.x).abs() < 1.0 && below.y > at.y, "a line runs down its column");
+
+        let click = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(below), click(below, egui::PointerButton::Secondary, true)]);
+        frame(&mut app, vec![click(below, egui::PointerButton::Secondary, false)]);
+        let texts = frame(&mut app, vec![]);
+        let item = spot(&texts, "Delete from here");
+        frame(&mut app, vec![egui::Event::PointerMoved(item), click(item, egui::PointerButton::Primary, true)]);
+        frame(&mut app, vec![click(item, egui::PointerButton::Primary, false)]);
+        assert_eq!((app.delete_from, app.line_tree), (Some(d5), Some(true)), "right-click asks to delete, the tree stays open");
+        app.delete_from = None;
+
+        let texts = frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(texts.iter().filter(|t| t.0 == "1.d4").count(), 2, "the preview names the hovered line");
+        let texts = frame(&mut app, vec![egui::Event::PointerMoved(at + Vec2::new(0.0, 300.0))]);
+        assert_eq!(texts.iter().filter(|t| t.0 == "1.d4").count(), 2, "off the moves, the preview keeps the last one");
+        let press = |frame: &mut dyn FnMut(&mut App, Vec<egui::Event>) -> Vec<(String, egui::Pos2)>, app: &mut App, at, button| {
+            frame(app, vec![egui::Event::PointerMoved(at), click(at, button, true)]);
+            frame(app, vec![click(at, button, false)]);
+            frame(app, vec![])
+        };
+        let texts = press(&mut frame, &mut app, at, egui::PointerButton::Primary);
+        assert_eq!(app.current, 0, "a click zooms in without leaving the current move");
+        assert!(texts.iter().any(|t| t.0 == "d5") && !texts.iter().any(|t| t.0 == "e5"), "only the zoomed move's lines are left");
+        let texts = press(&mut frame, &mut app, spot(&texts, "1.d4"), egui::PointerButton::Primary);
+        assert!(texts.iter().any(|t| t.0 == "e5"), "clicking the top zooms back out");
+
+        let texts = press(&mut frame, &mut app, spot(&texts, "1.d4"), egui::PointerButton::Secondary);
+        press(&mut frame, &mut app, spot(&texts, "Go to this move"), egui::PointerButton::Primary);
+        assert_eq!((app.current, app.line_tree), (d4, None));
+    }
+
+    #[test]
+    fn pieces_glide_from_the_square_they_left_over_the_piece_they_take() {
+        let board = |fen: &str| fen.parse::<shakmaty::fen::Fen>().unwrap().into_position::<shakmaty::Chess>(shakmaty::CastlingMode::Standard).unwrap().board().clone();
+        let start = board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        let scandi = board("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2");
+        let taken = board("rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2");
+        let pawn = |color| shakmaty::Piece { color, role: shakmaty::Role::Pawn };
+        let mut two = slides(&start, &scandi);
+        two.sort_by_key(|s| s.1);
+        assert_eq!(two, [(pawn(Color::White), Square::E2, Square::E4, None), (pawn(Color::Black), Square::D7, Square::D5, None)]);
+        assert_eq!(slides(&scandi, &taken), [(pawn(Color::White), Square::E4, Square::D5, Some(pawn(Color::Black)))]);
+        assert!(slides(&start, &start).is_empty());
     }
 
     #[test]
