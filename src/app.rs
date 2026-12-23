@@ -2907,23 +2907,42 @@ impl App {
         Some((review.quality, move_destination(played), suggested))
     }
 
+    fn image_evaluation(&self, index: usize) -> Option<(f32, String)> {
+        let pos = self.replay.as_ref()?.nodes[index].position.as_ref()?;
+        let saved_score = self.loaded.as_ref().and_then(|g| g.game.review.as_ref())
+            .and_then(|report| report.moves.iter().find(|m| m.node == index)).map(|m| m.score.as_str());
+        evaluation_bar_value(pos, self.lines.first().map(|e| e.score.as_str()).or(saved_score))
+    }
+
+    // Reserve the same space throughout a GIF, even if only the final position has a result.
+    fn image_parts_for(&self, mut parts: [bool; 6], nodes: &[usize]) -> [bool; 6] {
+        parts[4] = parts[4] && nodes.iter().any(|&index| self.image_evaluation(index).is_some());
+        parts
+    }
+
     /// Paints the current position for Copy Board Image, using the active theme and selected parts.
-    fn board_image(&self, ui: &mut egui::Ui, parts: [bool; 6]) -> Option<egui::Rect> {
+    fn board_image(&self, ui: &mut egui::Ui, parts: [bool; 6], motion: Option<GifMotion>) -> Option<egui::Rect> {
         const SIDE: f32 = 400.0;
         let [coordinates, last_move, drawings, review, evaluation, caption] = parts;
         let replay = self.replay.as_ref()?;
         let node = &replay.nodes[self.current];
         let pos = node.position.as_ref()?;
-        let saved_score = self.loaded.as_ref().and_then(|g| g.game.review.as_ref())
-            .and_then(|report| report.moves.iter().find(|m| m.node == self.current)).map(|m| m.score.as_str());
-        let evaluation = evaluation.then(|| evaluation_bar_value(pos, self.lines.first().map(|e| e.score.as_str()).or(saved_score))).flatten();
+        let value = if evaluation {
+            let current = self.image_evaluation(self.current);
+            match motion {
+                Some(step) => glide_evaluation(current, self.image_evaluation(step.child), step.progress),
+                None => current,
+            }
+        } else {
+            None
+        };
         let caption = caption.then(|| {
             let title = self.game_title().unwrap_or_default();
             if self.current == 0 { title } else { format!("{title}  ·  {}", replay.label(self.current)) }
         });
         let cell = SIDE / 8.0;
         let bind = if coordinates { 22.0 } else { 10.0 };
-        let left = if evaluation.is_some() { 28.0 + bind } else { 0.0 };
+        let left = if evaluation { 28.0 + bind } else { 0.0 };
         let top = if caption.is_some() { 28.0 } else { 0.0 };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(left + SIDE + 2.0 * bind, top + SIDE + 2.0 * bind), egui::Sense::hover());
         let painter = ui.painter_at(rect);
@@ -2936,7 +2955,7 @@ impl App {
             let galley = painter.layout_job(job);
             painter.galley(egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + (top + bind - galley.size().y) / 2.0), galley, IVORY);
         }
-        if let Some((white_share, label)) = evaluation {
+        if let Some((white_share, label)) = value {
             let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + bind, origin.y), Vec2::new(28.0, SIDE));
             paint_evaluation(&painter, bar, white_share, white_share, label, self.flipped);
             painter.rect_stroke(bar, 0, egui::Stroke::new(1.0_f32, CLOTH_SHADOW), egui::StrokeKind::Outside);
@@ -2947,6 +2966,7 @@ impl App {
             origin + Vec2::new((col as f32 + 0.5) * cell, (row as f32 + 0.5) * cell)
         };
         let previous = node.parent.and_then(|p| replay.nodes[p].position.as_ref()).filter(|_| last_move);
+        let flights = motion.map(|step| moving_pieces(step.movement)).unwrap_or_default();
         let coordinate = Color32::from_rgb(214, 202, 176);
         for row in 0..8 { for col in 0..8 {
             let file = if self.flipped { 7 - col } else { col };
@@ -2956,12 +2976,23 @@ impl App {
             let square_rect = egui::Rect::from_min_size(min, Vec2::splat(cell));
             let changed = previous.is_some_and(|p| p.board().piece_at(square) != pos.board().piece_at(square));
             self.board_art.paint_square(&painter, square_rect, [col, row], changed, false);
-            if let Some(piece) = pos.board().piece_at(square) {
+            if let Some(piece) = pos.board().piece_at(square)
+                && !flights.iter().flatten().any(|&(from, _)| from == square)
+            {
                 painter.image(self.board_art.pieces.id(), square_rect, piece_uv(piece), Color32::WHITE);
             }
             if coordinates && col == 0 { painter.text(min - Vec2::new(bind / 2.0 + 1.5, -cell / 2.0), egui::Align2::CENTER_CENTER, (rank + 1).to_string(), egui::FontId::proportional(11.0), coordinate); }
             if coordinates && row == 7 { painter.text(min + Vec2::new(cell / 2.0, cell + bind / 2.0 + 1.5), egui::Align2::CENTER_CENTER, ((b'a' + file as u8) as char).to_string(), egui::FontId::proportional(11.0), coordinate); }
         }}
+        // In transit we still paint the previous position, including any piece about to be captured.
+        if let Some(step) = motion {
+            for (from, to) in flights.into_iter().flatten() {
+                let piece = pos.board().piece_at(from)?;
+                let at = center(from).lerp(center(to), step.progress);
+                painter.image(self.board_art.pieces.id(), egui::Rect::from_center_size(at, Vec2::splat(cell)), piece_uv(piece), Color32::WHITE);
+            }
+            return Some(rect);
+        }
         let verdict = self.verdict().filter(|_| review);
         if let Some((quality, _, Some(m))) = verdict
             && matches!(quality, engine::Quality::Inaccuracy | engine::Quality::Mistake | engine::Quality::Blunder)
@@ -2994,20 +3025,29 @@ impl App {
             ui.heading("Copy board image");
             ui.add_space(8.0);
             ui.horizontal_top(|ui| {
-                preview = self.board_image(ui, parts);
+                preview = self.board_image(ui, self.image_parts_for(parts, &[self.current]), None);
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Include").strong());
-                    for (on, label) in parts.iter_mut().zip(IMAGE_PARTS) {
+                    ui.set_width(178.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.spacing_mut().item_spacing.y = 9.0;
+                    for (i, (on, label)) in parts.iter_mut().zip(IMAGE_PARTS).enumerate() {
+                        if i == 0 {
+                            ui.label(RichText::new("Board").strong());
+                        } else if i == 3 {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(RichText::new("Game details").strong());
+                        }
                         ui.checkbox(on, label);
                     }
                 });
             });
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                copy = ui.add(egui::Button::new(RichText::new("Copy").color(Color32::WHITE)).fill(GREEN)).clicked();
+                copy = ui.add(egui::Button::new(RichText::new("Copy image").color(Color32::WHITE)).fill(GREEN)).clicked();
                 gif = ui.add_enabled(self.gif.is_none(), egui::Button::new("Copy GIF"))
-                    .on_hover_text("Every move of the main line, a second each").clicked();
+                    .on_hover_text("Animate the main line at one second per move").clicked();
                 close = ui.button("Cancel").clicked();
             });
         });
@@ -3018,9 +3058,11 @@ impl App {
         }
         if copy && preview.is_some() {
             self.board_image = false;
-            match self.render_board_images(ctx, parts, 2.0 * ctx.pixels_per_point(), &[self.current]) {
-                Ok(mut images) => {
-                    ctx.copy_image(images.remove(0));
+            match self.render_board_images(ctx, parts, 2.0 * ctx.pixels_per_point(), &[self.current], |image, _| {
+                ctx.copy_image(image);
+                Ok(())
+            }) {
+                Ok(()) => {
                     self.status = ("Board image copied to the clipboard.".into(), Instant::now());
                 }
                 Err(e) => self.error = Some(format!("Could not copy the board image: {e}")),
@@ -3033,17 +3075,16 @@ impl App {
             }
             // Live engine lines belong to the position on the board alone, so every frame uses the saved review.
             let lines = std::mem::take(&mut self.lines);
-            let frames = self.render_board_images(ctx, parts, 2.0, &line);
+            let mut frames = GifFrames::default();
+            let rendered = self.render_board_images(ctx, parts, 2.0, &line, |image, delay| frames.push(image, delay));
             self.lines = lines;
-            match frames {
-                Ok(frames) => {
+            match rendered {
+                Ok(()) => {
                     let name = format!("{}.gif", self.game_title().filter(|t| !t.is_empty()).unwrap_or("Game".into()).replace(['/', ':'], "-"));
                     let ctx = ctx.clone();
-                    self.status = (format!("Making a GIF of {} positions…", frames.len()), Instant::now());
+                    self.status = (format!("Making a GIF of {} positions…", line.len()), Instant::now());
                     self.gif = Some(std::thread::spawn(move || {
-                        let mut delays = vec![100; frames.len()];
-                        *delays.last_mut().unwrap() = 300;
-                        let gif = encode_gif(&frames, &delays).map_err(|e| e.to_string());
+                        let gif = frames.encode().map_err(|e| e.to_string());
                         ctx.request_repaint();
                         gif.map(|gif| (name, gif))
                     }));
@@ -3056,8 +3097,9 @@ impl App {
     }
 
     /// Paints the board image of each of `nodes` into an off-screen framebuffer at `scale` pixels per point.
-    fn render_board_images(&mut self, ctx: &egui::Context, parts: [bool; 6], scale: f32, nodes: &[usize]) -> Result<Vec<egui::ColorImage>, String> {
+    fn render_board_images(&mut self, ctx: &egui::Context, parts: [bool; 6], scale: f32, nodes: &[usize], mut emit: impl FnMut(egui::ColorImage, u16) -> Result<(), String>) -> Result<(), String> {
         let gl = self.gl.clone().ok_or("OpenGL is not available")?;
+        let parts = self.image_parts_for(parts, nodes);
         let off = egui::Context::default();
         off.set_fonts(ctx.fonts(|f| f.definitions().clone()));
         off.set_style(ctx.style());
@@ -3068,10 +3110,23 @@ impl App {
         let current = self.current;
         let mut painter = eframe::egui_glow::Painter::new(gl.clone(), "", None, false).map_err(|e| e.to_string());
         let images = match &mut painter {
-            Ok(painter) => nodes.iter().map(|&node| {
+            Ok(painter) => nodes.iter().enumerate().try_for_each(|(i, &node)| {
                 self.current = node;
-                self.render_frame(&off, painter, parts, scale)
-            }).collect(),
+                let next = nodes.get(i + 1).and_then(|&child| {
+                    let replay = self.replay.as_ref()?;
+                    parse_san(replay.nodes[node].position.as_ref()?, &replay.nodes[child].san).map(|m| (child, m))
+                });
+                let hold = if i + 1 == nodes.len() { 300 } else if next.is_some() { 100 - GLIDE_STEPS * GLIDE_DELAY } else { 100 };
+                emit(self.render_frame(&off, painter, parts, scale, None)?, hold)?;
+                if let Some((child, movement)) = next {
+                    for step in 1..=GLIDE_STEPS {
+                        let t = step as f32 / (GLIDE_STEPS + 1) as f32;
+                        let motion = GifMotion { movement, child, progress: t * t * (3.0 - 2.0 * t) };
+                        emit(self.render_frame(&off, painter, parts, scale, Some(motion))?, GLIDE_DELAY)?;
+                    }
+                }
+                Ok(())
+            }),
             Err(e) => Err(e.clone()),
         };
         if let Ok(painter) = &mut painter {
@@ -3082,13 +3137,13 @@ impl App {
     }
 
     /// One board image, painted by `off` (which owns the art's textures) through `painter`.
-    fn render_frame(&self, off: &egui::Context, painter: &mut eframe::egui_glow::Painter, parts: [bool; 6], scale: f32) -> Result<egui::ColorImage, String> {
+    fn render_frame(&self, off: &egui::Context, painter: &mut eframe::egui_glow::Painter, parts: [bool; 6], scale: f32, motion: Option<GifMotion>) -> Result<egui::ColorImage, String> {
         use eframe::glow::{self, HasContext};
         let mut input = egui::RawInput::default();
         input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
         let mut rect = None;
         let out = off.run(input, |off| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(off, |ui| rect = self.board_image(ui, parts));
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(off, |ui| rect = self.board_image(ui, parts, motion));
         });
         let rect = rect.ok_or("there is no position to show")?;
         let ppp = out.pixels_per_point;
@@ -6142,6 +6197,41 @@ fn piece_uv(piece: Piece) -> egui::Rect {
     egui::Rect::from_min_max(egui::pos2(column as f32 / 6.0, top), egui::pos2((column + 1) as f32 / 6.0, top + 0.5))
 }
 
+const GLIDE_STEPS: u16 = 6;
+const GLIDE_DELAY: u16 = 4; // hundredths of a second
+
+#[derive(Clone, Copy)]
+struct GifMotion {
+    movement: Move,
+    child: usize,
+    progress: f32,
+}
+
+// Animate the fill, keeping real score labels on their own side of the bar.
+// An unscored endpoint uses an unlabelled midpoint, never a fabricated score.
+fn glide_evaluation(from: Option<(f32, String)>, to: Option<(f32, String)>, progress: f32) -> Option<(f32, String)> {
+    if from.is_none() && to.is_none() {
+        return None;
+    }
+    let (start, old_label) = from.unwrap_or((0.5, String::new()));
+    let (end, new_label) = to.unwrap_or((0.5, String::new()));
+    let fill = egui::lerp(start..=end, progress);
+    let crossed = (start >= 0.5) != (fill >= 0.5);
+    let label = if crossed || progress >= 1.0 { new_label } else { old_label };
+    Some((fill, label))
+}
+
+fn moving_pieces(m: Move) -> [Option<(Square, Square)>; 2] {
+    let rook = match m {
+        Move::Castle { king, rook } => {
+            let file = if rook.file() > king.file() { shakmaty::File::F } else { shakmaty::File::D };
+            Some((rook, Square::from_coords(file, king.rank())))
+        }
+        _ => None,
+    };
+    [rook, m.from().map(|from| (from, move_destination(m)))]
+}
+
 fn move_destination(movement: Move) -> Square {
     match movement {
         Move::Castle { king, rook } => Square::from_coords(
@@ -6456,6 +6546,119 @@ mod tests {
     }
 
     #[test]
+    fn gif_bar_tracks_piece_progress_and_switches_sides() {
+        let start = || Some((0.75, "+3".to_owned()));
+        let end = || Some((0.25, "-3".to_owned()));
+        assert_eq!(glide_evaluation(start(), end(), 0.25), Some((0.625, "+3".into())));
+        assert_eq!(glide_evaluation(start(), end(), 0.75), Some((0.375, "-3".into())));
+        assert_eq!(glide_evaluation(end(), start(), 0.5), Some((0.5, "+3".into())));
+        assert_eq!(glide_evaluation(None, Some((1.0, "1-0".into())), 0.5), Some((0.75, String::new())));
+        assert_eq!(glide_evaluation(None, None, 0.5), None);
+    }
+
+    #[test]
+    fn gif_glides_one_piece_without_leaving_a_copy_at_its_source() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. e4 *".as_bytes())
+            .read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap();
+        app.show_scratch(game, None);
+        app.current = 0;
+        let m = parse_san(&shakmaty::Chess::default(), "e4").unwrap();
+        for flipped in [false, true] {
+            app.flipped = flipped;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    app.board_image(ui, [false; 6], Some(GifMotion { movement: m, child: 1, progress: 0.5 })).unwrap();
+                });
+            });
+            let centers: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == app.board_art.pieces.id() => Some(mesh.calc_bounds().center()),
+                _ => None,
+            }).collect();
+            assert_eq!(centers.len(), 32);
+            let midpoint = if flipped { egui::pos2(185.0, 135.0) } else { egui::pos2(235.0, 285.0) };
+            assert_eq!(centers.last(), Some(&midpoint));
+        }
+        let castle = Move::Castle { king: Square::E1, rook: Square::H1 };
+        assert_eq!(moving_pieces(castle), [Some((Square::H1, Square::F1)), Some((Square::E1, Square::G1))]);
+    }
+
+    #[test]
+    fn board_image_dialog_keeps_all_options_on_one_line() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. f3 e5 2. g4 Qh4# 0-1".as_bytes())
+            .read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap();
+        app.show_scratch(game, None);
+        app.current = 4;
+        app.board_image = true;
+        app.image_parts = [true; 6];
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 720.0));
+        let mut draw = || ctx.run(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ctx| app.board_image_dialog(ctx));
+        let _ = draw();
+        let _ = draw();
+        let output = draw();
+        for label in IMAGE_PARTS {
+            let text = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+            assert_eq!(text.galley.rows.len(), 1, "{label}");
+            assert!(bounds.contains_rect(text.visual_bounding_rect()), "{label}");
+        }
+    }
+
+    #[test]
+    fn gif_reserves_the_evaluation_column_before_checkmate() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = library::open(&path).unwrap();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), path, db);
+        let game = pgn_reader::Reader::new("1. f3 e5 2. g4 Qh4# 0-1".as_bytes())
+            .read_game(&mut crate::pgn::Parser).unwrap().unwrap().unwrap();
+        app.show_scratch(game, None);
+        let nodes = [0, 1, 2, 3, 4];
+        assert!(!app.image_parts_for([true; 6], &nodes[..4])[4]);
+        assert!(!app.image_parts_for([false; 6], &nodes)[4]);
+        let parts = app.image_parts_for([true; 6], &nodes);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for node in nodes {
+                    app.current = node;
+                    assert_eq!(app.board_image(ui, parts, None).unwrap().size(), Vec2::new(494.0, 472.0));
+                }
+            });
+        });
+
+        // The last move goes from unscored to a black win. Halfway through, White has 25% of 400 px.
+        app.current = 3;
+        let movement = parse_san(app.replay.as_ref().unwrap().nodes[3].position.as_ref().unwrap(), "Qh4#").unwrap();
+        let motion = GifMotion { movement, child: 4, progress: 0.5 };
+        for flipped in [false, true] {
+            app.flipped = flipped;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    app.board_image(ui, parts, Some(motion)).unwrap();
+                });
+            });
+            let fill = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == IVORY && r.rect.width() == 28.0 => Some(r.rect),
+                _ => None,
+            }).unwrap();
+            assert_eq!(fill.height(), 100.0);
+            assert_eq!(fill.top(), if flipped { 50.0 } else { 350.0 });
+        }
+    }
+
+    #[test]
     fn board_image_sizes_to_its_parts_and_copies_the_preview() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -6475,7 +6678,7 @@ mod tests {
         let preview = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 for parts in [[true; 6], [false; 6]] {
-                    sizes.push(app.board_image(ui, parts).unwrap().size());
+                    sizes.push(app.board_image(ui, app.image_parts_for(parts, &[app.current]), None).unwrap().size());
                 }
             });
         });
@@ -6500,7 +6703,7 @@ mod tests {
         assert_eq!(sizes, [Vec2::new(444.0, 472.0), Vec2::new(420.0, 420.0)]);
 
         // Copy renders with OpenGL, which tests lack, so it reports that rather than copying.
-        assert_eq!(app.render_board_images(&ctx, [true; 6], 2.0, &[3]).unwrap_err(), "OpenGL is not available");
+        assert_eq!(app.render_board_images(&ctx, [true; 6], 2.0, &[3], |_, _| Ok(())).unwrap_err(), "OpenGL is not available");
     }
 
     #[test]
@@ -7604,18 +7807,36 @@ fn pretty_date(date: &str) -> Option<String> {
     })
 }
 
-/// Encodes equal-sized frames as a looping GIF, each shown for its delay in hundredths of a second. After the first,
-/// a frame holds only the box of pixels that changed, the rest transparent, so a move costs little more than its squares.
-fn encode_gif(frames: &[egui::ColorImage], delays: &[u16]) -> Result<Vec<u8>, gif::EncodingError> {
-    let [w, h] = frames[0].size;
-    let mut out = Vec::new();
-    let mut encoder = gif::Encoder::new(&mut out, w as u16, h as u16, &[])?;
-    encoder.set_repeat(gif::Repeat::Infinite)?;
-    let mut previous: Option<&egui::ColorImage> = None;
-    for (image, &delay) in frames.iter().zip(delays) {
+/// Keep only one full board while rendering. A long game has hundreds of intermediate frames.
+#[derive(Default)]
+struct GifFrames {
+    previous: Option<egui::ColorImage>,
+    patches: Vec<GifPatch>,
+}
+
+struct GifPatch {
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    delay: u16,
+    rgba: Vec<u8>,
+}
+
+impl GifFrames {
+    fn push(&mut self, image: egui::ColorImage, delay: u16) -> Result<(), String> {
+        let [w, h] = image.size;
+        let previous = self.previous.as_ref();
+        if previous.is_some_and(|p| p.size != image.size) {
+            return Err("GIF frame dimensions differ".into());
+        }
         let same = |i: usize| previous.is_some_and(|p| p.pixels[i] == image.pixels[i]);
         let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
         for y in 0..h {
+            let row = y * w..(y + 1) * w;
+            if previous.is_some_and(|p| p.pixels[row.clone()] == image.pixels[row.clone()]) {
+                continue;
+            }
             for x in 0..w {
                 if !same(y * w + x) {
                     (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
@@ -7633,13 +7854,26 @@ fn encode_gif(frames: &[egui::ColorImage], delays: &[u16]) -> Result<Vec<u8>, gi
                 rgba.extend_from_slice(&if same(i) { [0; 4] } else { image.pixels[i].to_array() });
             }
         }
-        let mut frame = gif::Frame::from_rgba_speed((x1 - x0) as u16, (y1 - y0) as u16, &mut rgba, 10);
-        (frame.left, frame.top, frame.delay, frame.dispose) = (x0 as u16, y0 as u16, delay, gif::DisposalMethod::Keep);
-        encoder.write_frame(&frame)?;
-        previous = Some(image);
+        self.patches.push(GifPatch {
+            left: x0 as u16, top: y0 as u16, width: (x1 - x0) as u16, height: (y1 - y0) as u16, delay, rgba,
+        });
+        self.previous = Some(image);
+        Ok(())
     }
-    drop(encoder);
-    Ok(out)
+
+    fn encode(self) -> Result<Vec<u8>, gif::EncodingError> {
+        let mut out = Vec::new();
+        let first = &self.patches[0];
+        let mut encoder = gif::Encoder::new(&mut out, first.width, first.height, &[])?;
+        encoder.set_repeat(gif::Repeat::Infinite)?;
+        for mut patch in self.patches {
+            let mut frame = gif::Frame::from_rgba_speed(patch.width, patch.height, &mut patch.rgba, 10);
+            (frame.left, frame.top, frame.delay, frame.dispose) = (patch.left, patch.top, patch.delay, gif::DisposalMethod::Keep);
+            encoder.write_frame(&frame)?;
+        }
+        drop(encoder);
+        Ok(out)
+    }
 }
 
 /// Puts a GIF on the clipboard as a file, which chat apps paste still animated, and as GIF data for apps that read images.
@@ -7661,11 +7895,25 @@ fn copy_gif(name: &str, gif: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 #[test]
+fn gif_rejects_mismatched_row_widths() {
+    let frames = [[4, 3], [6, 3]].map(|size| egui::ColorImage::filled(size, Color32::RED));
+    let mut gif = GifFrames::default();
+    let [first, second] = frames;
+    gif.push(first, 100).unwrap();
+    assert!(gif.push(second, 300).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn gif_frames_after_the_first_hold_only_what_changed() {
     let first = egui::ColorImage::filled([4, 3], Color32::RED);
     let mut second = first.clone();
     second.pixels[4 + 2] = Color32::BLUE;
-    let gif = encode_gif(&[first.clone(), second, first], &[100, 100, 300]).unwrap();
+    let mut frames = GifFrames::default();
+    frames.push(first.clone(), 100).unwrap();
+    frames.push(second, 100).unwrap();
+    frames.push(first, 300).unwrap();
+    let gif = frames.encode().unwrap();
     let mut decoder = gif::DecodeOptions::new().read_info(gif.as_slice()).unwrap();
     let mut boxes = Vec::new();
     while let Some(frame) = decoder.read_next_frame().unwrap() {
